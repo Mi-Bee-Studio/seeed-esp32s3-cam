@@ -34,6 +34,7 @@
 #include "video_recorder.h"
 #include "csi_motion.h"   /* 契约 v1.7：CSI 调参键族热应用 + AT+CSI 快照 */
 #include "wifi_channel_health.h"   /* 契约 v1.7 ①b：信道健康快照 */
+#include "crash_breaker.h" /* 板级扩展：AT+BRKCLR 清除自愈断路器状态 */
 
 static const char *TAG = "at_port";
 
@@ -809,10 +810,25 @@ static esp_err_t ext_chhealth_handler(const char *cmd)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+/* AT+BRKCLR —— 清除 PIT-062 自愈断路器（cam_brk NVS 命名空间）并重启。
+ * 硬件根因（排线/电源/相机）修复后，设备否则会一直停在 SAFE AP-only 档
+ * 直到 60min+30min 自愈周期走完；台架/现场都需要一个立即恢复入口。
+ * 只读回执不含密钥；操作幂等。 */
+static esp_err_t ext_brkclr_handler(const char *cmd)
+{
+    (void)cmd;
+    crash_breaker_reset();
+    at_port_write("+BRKCLR: breaker cleared, rebooting\r\nOK\r\n");
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+    return ESP_OK;   /* not reached */
+}
+
 static const at_ext_cmd_t s_ext_cmds[] = {
     { "CSI",   "CSI? (live sensing snapshot)",        ext_csi_handler },
     { "CSICAL", "CSICAL (trigger recalibration)",     ext_csical_handler },
     { "CHHEALTH", "CHHEALTH? | CHHEALTH=SCAN (channel health)", ext_chhealth_handler },
+    { "BRKCLR", "BRKCLR (clear crash breaker + reboot)", ext_brkclr_handler },
 };
 
 const at_ext_cmd_t *at_port_ext_cmds(int *count)

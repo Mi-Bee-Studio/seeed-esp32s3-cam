@@ -34,9 +34,11 @@
 
 #include "mjpeg_streamer.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "frame_broadcaster.h"
 #include "video_recorder.h"
 #include "config_manager.h"
+#include "rtsp_server.h"   /* RTSP 会话数：MJPEG 准入预算与其互斥 */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -390,6 +392,44 @@ static void mjpeg_listen_task(void *arg)
             send(client_sock, reject, strlen(reject), 0);
             close(client_sock);
             continue;
+        }
+
+        /* 内部 DRAM 准入（2026-12-04 稳定性修复）：每个 MJPEG 客户端约
+         * 11KB 内部 RAM（4KB 任务栈 + lwIP/socket/pbuf 固定开销）。3 路 +
+         * RTSP 会话可把内部堆压到 ~17KB；再叠加 httpd/CSI 的任何分配失败
+         * 都会走进历史"不稳定/重启"的路径。与 RTSP 会话创建同一双指标
+         * 门槛：空间不足时礼貌 503，而不是硬撑到 OOM。
+         * 效果：纯 MJPEG 仍可 3 路（第 3 路准入时 ~29KB）；有 RTSP 会话时
+         * 第 3 路被拒，保住 RTSP/管理面的堆余量。 */
+        {
+            const size_t kMjpegHeapFloorTotal = 20 * 1024;
+            /* 8KB：本板运行期最大连续块稳定在 8704B（10KB 门槛会永久拒流） */
+            const size_t kMjpegHeapFloorBlock = 8 * 1024;
+            size_t free_total = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+            size_t free_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+            bool rtsp_active = rtsp_server_client_count() > 0;
+            if (rtsp_active && s_client_count >= 2) {
+                ESP_LOGW(TAG, "Rejecting stream client: RTSP active, MJPEG cap 2 "
+                              "(total %uB block %uB)",
+                         (unsigned)free_total, (unsigned)free_block);
+                const char *reject_rtsp =
+                    "HTTP/1.1 503 Service Unavailable\r\n"
+                    "Content-Length: 34\r\n\r\nStream slots reserved for RTSP";
+                send(client_sock, reject_rtsp, strlen(reject_rtsp), 0);
+                close(client_sock);
+                continue;
+            }
+            if (free_total < kMjpegHeapFloorTotal || free_block < kMjpegHeapFloorBlock) {
+                ESP_LOGW(TAG, "Rejecting stream client: internal heap total=%uB block=%uB < %u/%uB",
+                         (unsigned)free_total, (unsigned)free_block,
+                         (unsigned)kMjpegHeapFloorTotal, (unsigned)kMjpegHeapFloorBlock);
+                const char *reject_heap =
+                    "HTTP/1.1 503 Service Unavailable\r\n"
+                    "Content-Length: 31\r\n\r\nInsufficient memory for stream";
+                send(client_sock, reject_heap, strlen(reject_heap), 0);
+                close(client_sock);
+                continue;
+            }
         }
 
         xSemaphoreTake(s_mutex, portMAX_DELAY);

@@ -59,3 +59,9 @@ bool crash_breaker_limp_active(void);
 /** 当前是否为 LAN 试运行开机（limp 下的每小时一次回归尝试；
  *  例外：满 30 分钟干净运行后已自动还原用户配置，limp 同时解除） */
 bool crash_breaker_lan_try_active(void);
+
+/** 清除断路器持久状态（AT+BRKCLR 恢复入口）：擦除 cam_brk 命名空间
+ *  （计数/limp/备份档/journal）并清运行时标志；调用方负责重启。
+ *  用途：排线/电源等硬件问题修复后，避免设备 forever 停在 SAFE 档，
+ *  也免去台架手工改 NVS。 */
+void crash_breaker_reset(void);

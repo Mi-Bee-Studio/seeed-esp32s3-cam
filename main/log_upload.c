@@ -41,9 +41,16 @@ static const char *TAG = "log_up";
 /* ---- RAM 日志环（PSRAM）------------------------------------------ */
 
 #define RING_SIZE (96u * 1024u)
+/* 单行上限：日志钩子在任意任务上下文调用，临时缓冲走栈而非 malloc——
+ * 旧实现对每一行 vsnprintf(NULL,0) 后 malloc(len+1)（最长可达 96KB），
+ * 高频日志（上传器/CSI/RTSP 拒绝）持续搅动内部 DRAM，是 PIT-062 期间
+ * 内部堆碎片化（最大连续块 8.7KB < RTSP 10KB 门槛）的直接放大器。
+ * 512B 足够容纳本仓最长的状态行；更长的行截断（诊断可接受）。 */
+#define RING_LINE_MAX 512u
 static char *s_ring = NULL;
 static size_t s_ring_head = 0;      /* 写入位置 */
 static size_t s_ring_used = 0;      /* 有效数据（≤RING_SIZE） */
+static size_t s_ring_total = 0;     /* 累计写入字节（饱和，用于判断回绕） */
 static vprintf_like_t s_orig_vprintf = NULL;
 
 /* IDF v6：esp_log_set_vprintf 的钩子签名是 vprintf_like_t
@@ -61,28 +68,26 @@ static int ring_tee_vprintf(const char *fmt, va_list args)
     }
 
     if (s_ring) {
+        /* 栈缓冲 + 单次 vsnprintf：不碰堆，杜绝日志路径的 malloc 抖动。 */
+        char tmp[RING_LINE_MAX];
         va_list copy2;
         va_copy(copy2, args);
-        int n = vsnprintf(NULL, 0, fmt, copy2);
+        int n = vsnprintf(tmp, sizeof(tmp), fmt, copy2);
         va_end(copy2);
         if (n > 0) {
             size_t len = (size_t)n;
-            if (len >= RING_SIZE) len = RING_SIZE - 1;   /* 超长行截断 */
-            char *tmp = (char *)malloc(len + 1);
-            if (tmp) {
-                va_list copy3;
-                va_copy(copy3, args);
-                vsnprintf(tmp, len + 1, fmt, copy3);
-                va_end(copy3);
-                /* 追加到环（顺序写，满后从头覆盖） */
-                for (size_t i = 0; i < len; i++) {
-                    s_ring[s_ring_head] = tmp[i];
-                    s_ring_head = (s_ring_head + 1) % RING_SIZE;
-                }
-                if (s_ring_used < RING_SIZE) s_ring_used += len;
-                else s_ring_head = s_ring_head % RING_SIZE;
-                free(tmp);
+            if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;   /* 超长行截断 */
+            /* 追加到环（顺序写，满后从头覆盖） */
+            for (size_t i = 0; i < len; i++) {
+                s_ring[s_ring_head] = tmp[i];
+                s_ring_head = (s_ring_head + 1) % RING_SIZE;
             }
+            if (len > (size_t)-1 - s_ring_total) {
+                s_ring_total = (size_t)-1;               /* 饱和，防溢出 */
+            } else {
+                s_ring_total += len;
+            }
+            s_ring_used = (s_ring_total < RING_SIZE) ? s_ring_total : RING_SIZE;
         }
     }
     return ret;
@@ -246,13 +251,13 @@ static void upload_task(void *arg)
         tail_len = s_ring_used > tail_max ? tail_max : s_ring_used;
         tail = (char *)malloc(tail_len + 1);
         if (tail) {
-            if (s_ring_used <= RING_SIZE) {
-                /* 未回绕：head 之后是旧数据、0..head 是新数据 → 取最后 tail_len */
+            if (s_ring_total < RING_SIZE) {
+                /* 未回绕：0..head 是新数据，取最后 tail_len 字节 */
                 size_t start = (s_ring_head > tail_len) ? s_ring_head - tail_len : 0;
                 tail_len = s_ring_head - start;
                 memcpy(tail, s_ring + start, tail_len);
             } else {
-                /* 已回绕：head 前的 tail_len 字节即最新（跨越环尾） */
+                /* 已回绕（含刚好写满 head==0）：head 前的 tail_len 字节即最新 */
                 size_t start = (s_ring_head + RING_SIZE - tail_len) % RING_SIZE;
                 for (size_t i = 0; i < tail_len; i++) {
                     tail[i] = s_ring[(start + i) % RING_SIZE];

@@ -37,6 +37,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include "freertos/event_groups.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -112,6 +113,17 @@ typedef struct {
 
 static QueueHandle_t s_write_q = NULL;
 static TaskHandle_t s_writer_handle = NULL;
+
+/* 任务退出握手（2026-12-04 调度器 assert 修复）：
+ * recording_task / sd_writer_task 都在 self-delete 前把句柄置 NULL，旧
+ * recorder_full_stop 以 "句柄==NULL" 判断退出 → 句柄已空但任务尚未真正
+ * vTaskDelete(NULL) 的窗口里删掉 s_write_q，若 writer 还阻塞在队列上，
+ * vQueueDelete 会打穿就绪链表 → prvSelectHighestPriorityTaskSMP
+ * (xTaskScheduled==1) assert。改为任务在"最后一步"置位退出位，stop 等
+ * 两个位都到齐后才释放队列。 */
+#define REC_EXIT_RECORDER BIT0
+#define REC_EXIT_WRITER   BIT1
+static EventGroupHandle_t s_exit_eg = NULL;
 
 /* Resolution → pixel dimensions（家族刻度 framesize_t：10=VGA … 15=UXGA，
  * 契约 v1.3 §5；与 camera_driver.c res_to_framesize 恒等映射同源） */
@@ -834,9 +846,9 @@ static void sd_writer_task(void *arg)
         frame_buf_release(wmsg.fb);
     }
     esp_task_wdt_delete(NULL);
-    /* 必须先置空句柄再自删：recorder_stop 的等待循环靠它判断任务已退出，
-     * 否则等满 10s 后对已释放的 TCB vTaskDelete → uxListRemoved 崩溃
-     * （2026-09-03 两次停录后 LoadProhibited 重启，栈定位此处） */
+    /* 退出握手：置位后不再触碰 s_write_q；full_stop 见到位才释放队列。
+     * 仍置空句柄供状态观测；真正的回收由本任务 self-delete 完成。 */
+    if (s_exit_eg) xEventGroupSetBits(s_exit_eg, REC_EXIT_WRITER);
     s_writer_handle = NULL;
     vTaskDelete(NULL);
 }
@@ -1242,6 +1254,9 @@ static void recording_task(void *arg)
     esp_task_wdt_delete(NULL);
 
     ESP_LOGI(TAG, "Recording task exiting");
+    /* 退出握手：置位表示已走完所有队列/段收尾，full_stop 可安全释放队列。
+     * 置空句柄仅供观测；任务随后 self-delete，避免被外部 vTaskDelete 竞态。 */
+    if (s_exit_eg) xEventGroupSetBits(s_exit_eg, REC_EXIT_RECORDER);
     s_task_handle = NULL;
     vTaskDelete(NULL);
 }
@@ -1260,6 +1275,13 @@ esp_err_t recorder_init(void)
     if (!s_mutex) {
         ESP_LOGE(TAG, "Failed to create mutex");
         return ESP_ERR_NO_MEM;
+    }
+    if (!s_exit_eg) {
+        s_exit_eg = xEventGroupCreate();
+        if (!s_exit_eg) {
+            ESP_LOGE(TAG, "Failed to create exit event group");
+            return ESP_ERR_NO_MEM;
+        }
     }
     s_state = RECORDER_IDLE;
     ESP_LOGI(TAG, "Recorder initialized");
@@ -1325,6 +1347,11 @@ if (config_get()->timelapse_enabled && config_get()->timelapse_mode == 1) {
     motion_detector_start();
 }
 
+    /* 新一代任务启动前清退出位（上一代已由 full_stop 收割） */
+    if (s_exit_eg) {
+        xEventGroupClearBits(s_exit_eg, REC_EXIT_RECORDER | REC_EXIT_WRITER);
+    }
+
     BaseType_t ret = xTaskCreatePinnedToCore(
         recording_task,
         "recorder",
@@ -1375,27 +1402,34 @@ if (config_get()->timelapse_enabled && config_get()->timelapse_mode == 1) {
  * emit_events：用户停录像时播 recording_stopped；预览自然收尾不播（用户没在录像）。 */
 static void recorder_full_stop(bool emit_events)
 {
-    /* Wait for both tasks to finish — recording_task uses 5s watchdog chunks,
-     * sd_writer_task drains remaining queue on exit. Extended to 10s total. */
-    int waited = 0;
-    while ((s_task_handle != NULL || s_writer_handle != NULL) && waited < 10000) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        waited += 100;
+    /* 等两个任务各自发出"最后一步"退出位（不再触碰队列）。旧实现等句柄
+     * 变 NULL——那发生在 self-delete 之前，窗口里删队列会打穿阻塞任务的
+     * 就绪链表（2026-12-04 实捕 prvSelectHighestPriorityTaskSMP assert）。 */
+    bool exited = false;
+    if (s_exit_eg) {
+        const EventBits_t want = REC_EXIT_RECORDER | REC_EXIT_WRITER;
+        EventBits_t got = xEventGroupWaitBits(s_exit_eg, want, pdFALSE, pdTRUE,
+                                             pdMS_TO_TICKS(10000));
+        exited = ((got & want) == want);
+    }
+    if (!exited) {
+        ESP_LOGE(TAG, "Capture tasks did not signal exit in 10s — keeping queue "
+                      "allocated to avoid scheduler corruption");
     }
 
 /* Cleanup motion detector */
 motion_detector_deinit();
 
-    if (s_task_handle != NULL) {
-        vTaskDelete(s_task_handle);
-        s_task_handle = NULL;
-    }
-    if (s_writer_handle != NULL) {
-        vTaskDelete(s_writer_handle);
-        s_writer_handle = NULL;
-    }
-    if (s_write_q) {
-        vQueueDelete(s_write_q);
+    s_task_handle = NULL;    /* 任务自行 self-delete，不由外部 vTaskDelete */
+    s_writer_handle = NULL;
+    if (exited) {
+        if (s_write_q) {
+            vQueueDelete(s_write_q);
+            s_write_q = NULL;
+        }
+    } else {
+        /* 超时：队列可能仍有阻塞任务，释放会触发就绪链表断言。宁可泄漏
+         * 一个队列（下次 spawn 新建），也不制造不可恢复的调度器腐坏。 */
         s_write_q = NULL;
     }
 

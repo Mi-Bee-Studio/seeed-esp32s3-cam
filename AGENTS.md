@@ -684,3 +684,48 @@ RTSP 客户端）连续 **3h54m 零崩溃**，且是在 **80.5-82.5°C 历史最
 双槽同写（@0x10000 + @0x1e0000）**——otadata 指向哪槽就写哪槽之外的槽 =
 新固件静默休眠（2026-11-10 实锤：单槽刷写"成功"但板子跑旧 app，误导排查
 一整晚）。USB 刷写时 Web OTA 槽位翻转照常工作，不受影响。
+
+## 2026-12-04：稳定性排查——调度器 assert / 离网 / RTSP 兼容（已烧录验证）
+
+**现场**：设备从 LAN 消失；串口显示 crash_breaker SAFE（panic_cnt=3），配置
+SSID=MickeyBeeGT，而现网已改名 MickeyBeeGT3000（-63dBm ch13；MickeyBeeGT 仍
+-29dBm ch6）。`allow_ap_fallback=false` → STA 失败即无入口。用 serialtap NVS
+离线清 limp 恢复；WiFi 回强信号 MickeyBeeGT。
+
+**根因与修复**：
+1. **录制任务退出竞态（真凶，实捕 assert）**：recording_task / sd_writer_task
+   先置 `s_task_handle=NULL` 再 `vTaskDelete(NULL)`；`recorder_full_stop` 以
+   句柄为空判定退出，窗口内 `vQueueDelete(s_write_q)` 打到仍阻塞在队列上的
+   writer → `prvSelectHighestPriorityTaskSMP tasks.c:3642
+   (xTaskScheduled==1)` assert（backtrace 全在调度器 + `|<-CORRUPTED`）。
+   改为 EventGroup 退出位（任务最后一步置位），两位齐后才释放队列；超时
+   宁泄漏队列也不删。
+2. **RTSP SDP 非法**：`o=... IN IP4 <host>:<port>` + `c=0.0.0.0` → ffmpeg
+   `Invalid data found`。`o=`/`c=` 改用裸 host（端口只留在 control URL）。
+3. **MJPEG RTP 非标准**：旧 packetizer 把整段 JPEG 当 scan data、偏移从 0
+   起，标准客户端无法重组。改为 RFC 2435：scan 从 SOS 后开始、偏移
+   scan-relative、Type=0(4:2:2)、首包 Q=128 后续 Q=96、仅末包 marker。
+   ffmpeg TCP 实测解出 1280x720。
+4. **RTSP 会话/发送**：`get_num_sessions()` 无锁读 map → 加锁；发送持有全局
+   `session_mutex_` → 改 shared_ptr 快照后释放锁再发（一个零窗口客户端不再
+   钉死新 SETUP）；移除全局 backpressure 冷却（UDP ENOBUFS 连坐 TCP）；
+   移除 per-session 写锁（可能让控制任务卡在 join）。
+5. **内部 DRAM 准入**：每路 MJPEG ≈11KB；3 路 + RTSP 会把内部堆压到 ~17KB。
+   RTSP 门槛 24KB/7KB；MJPEG 门槛 20KB/8KB，且 RTSP 在场时 MJPEG 上限 2。
+   RTSP session/control 栈 8KB→6KB。预算：**3 路 MJPEG 或 2 路 MJPEG+RTSP**。
+6. **日志环每行 malloc**（最长 96KB）→ 栈 512B + 截断；用 `s_ring_total`
+   修正回绕判定（旧 `s_ring_used<=RING_SIZE` 分支永远成立）。
+7. **sdkconfig 可复现性**：`CONFIG_LWIP_TCP_SND_BUF_DEFAULT=49152` /
+   `TCP_WND_DEFAULT=32768` 只在生成 sdkconfig 里，clean build 静默退回 5760
+   （boot log `tcp tx win: 5760` 实锤）。已落 `sdkconfig.defaults`。
+8. **新增 `AT+BRKCLR`**（擦 cam_brk + 重启）：硬件修复后免手工改 NVS，
+   避免设备 forever 停在 SAFE 档。
+
+**验证**：AT+BRKCLR 后 panic_cnt=0；MJPEG 连接/断开 ×5 无重启；RTSP TCP
+`ffmpeg -t 3` 拿到 4 帧（1280x720），单帧 JPEG 可解码；UDP 可出帧（WiFi 丢包
+警告属正常）。
+
+**遗留**：espp TcpSocket 无 SO_SNDTIMEO，零窗口客户端仍可能阻塞 RTSP 发布
+线程（新连接 SETUP 已不被全局锁拖死）；3 路 MJPEG 与 RTSP 不可兼得（内部
+DRAM 预算）；MickeyBeeGT3000 弱信号（-63dBm）会掉线，优先 MickeyBeeGT
+（-29dBm）。

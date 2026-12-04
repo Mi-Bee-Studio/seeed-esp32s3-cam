@@ -18,11 +18,26 @@ std::string normalize_rtsp_path(std::string_view path) {
   return std::string(path);
 }
 
+// SDP o=/c= 行的地址字段必须是裸单播地址（RFC 4566），不能带端口。
+// MiBee 的会话配置把 server_address 传成 "host:port"（控制 URL 需要端口），
+// 旧代码直接写进 o= → ffmpeg/libavformat 判为非法 SDP（2026-12-04 实测：
+// DESCRIBE 200 但 ffprobe 报 "Invalid data found when processing input"）。
+std::string sdp_host_only(std::string_view addr) {
+  std::string h(addr);
+  const auto first = h.find(':');
+  const auto last = h.rfind(':');
+  if (first != std::string::npos && first == last) {
+    h.erase(first);
+  }
+  return h;
+}
+
 std::string make_legacy_mjpeg_sdp(std::string_view session_path, uint32_t session_id,
                                   std::string_view server_address) {
+  const std::string host = sdp_host_only(server_address);
   return "v=0\r\n"
          "o=- " +
-         std::to_string(session_id) + " 1 IN IP4 " + std::string(server_address) +
+         std::to_string(session_id) + " 1 IN IP4 " + host +
          "\r\n"
          "s=MJPEG Stream\r\n"
          "i=MJPEG Stream\r\n"
@@ -32,7 +47,7 @@ std::string make_legacy_mjpeg_sdp(std::string_view session_path, uint32_t sessio
          "\r\n"
          "a=mimetype:string;\"video/x-motion-jpeg\"\r\n"
          "m=video 0 RTP/AVP 26\r\n"
-         "c=IN IP4 0.0.0.0\r\n"
+         "c=IN IP4 " + host + "\r\n"
          "b=AS:256\r\n"
          "a=control:" +
          std::string(session_path) +
@@ -41,8 +56,11 @@ std::string make_legacy_mjpeg_sdp(std::string_view session_path, uint32_t sessio
 }
 
 #if defined(ESP_PLATFORM)
-constexpr size_t rtp_send_burst_size = 4;
-constexpr auto rtp_send_burst_delay = std::chrono::milliseconds(1);
+constexpr size_t rtp_send_burst_size = 2;
+/* 2ms/4pkts ≈ 2000 pps 上限；HD 12fps 单帧 ~23 包、双会话 ~46 包，
+ * 约 23ms/帧，仍低于 83ms 帧周期。给 lwIP/WiFi TX 留出排空时间，
+ * 减少 UDP ENOBUFS（2026-12-04 实测 1ms 会成批丢包）。 */
+constexpr auto rtp_send_burst_delay = std::chrono::milliseconds(2);
 constexpr auto initial_backpressure_cooldown = std::chrono::milliseconds(100);
 constexpr auto max_backpressure_cooldown = std::chrono::milliseconds(1000);
 constexpr auto base_capture_period = std::chrono::milliseconds(100);
@@ -164,8 +182,11 @@ void RtspServer::stop() {
   if (session_task_) {
     session_task_->stop();
   }
-  // clear the list of sessions
-  sessions_.clear();
+  // clear the list of sessions (under lock; snapshot senders may still hold refs)
+  {
+    std::lock_guard<std::mutex> lk(session_mutex_);
+    sessions_.clear();
+  }
 }
 
 void RtspServer::add_track(const TrackConfig &config) {
@@ -188,6 +209,11 @@ bool RtspServer::has_active_sessions() {
 }
 
 size_t RtspServer::get_num_sessions() const {
+  // sessions_ (unordered_map) 由 accept/session/reap 线程在 session_mutex_ 下
+  // 增删；视频喂流任务每秒读一次这里的 size()。旧实现无锁读取 map 内部指针，
+  // 与 erase/emplace 并发 = std::unordered_map 数据竞争（PIT-062 潜伏堆腐坏
+  // 的候选源之一）。加锁成本可忽略。
+  std::lock_guard<std::mutex> lk(session_mutex_);
   return sessions_.size();
 }
 
@@ -387,16 +413,17 @@ std::string RtspServer::generate_sdp(const std::string &session_path, uint32_t s
     return make_legacy_mjpeg_sdp(session_path, session_id, server_address);
   }
 
+  const std::string host = sdp_host_only(server_address);
   std::string sdp;
   sdp += "v=0\r\n";
-  sdp += fmt::format("o=- {} 1 IN IP4 {}\r\n", session_id, server_address);
+  sdp += fmt::format("o=- {} 1 IN IP4 {}\r\n", session_id, host);
   sdp += "s=RTSP Stream\r\n";
   sdp += "t=0 0\r\n";
   sdp += fmt::format("a=control:{}\r\n", session_path);
 
   for (const auto &track : tracks_) {
     sdp += track->packetizer->get_sdp_media_line() + "\r\n";
-    sdp += "c=IN IP4 0.0.0.0\r\n";
+    sdp += fmt::format("c=IN IP4 {}\r\n", host);
     sdp += "b=AS:256\r\n";
     sdp += track->packetizer->get_sdp_media_attributes() + "\r\n";
     sdp += fmt::format("a=control:{}/trackID={}\r\n", session_path, track->track_id);
@@ -409,8 +436,12 @@ void RtspServer::reap_closed_sessions() {
   std::lock_guard<std::mutex> lk(session_mutex_);
   for (auto it = sessions_.begin(); it != sessions_.end();) {
     auto &session = it->second;
-    if (session->is_closed()) {
-      logger_.info("Removing session {}", session->get_session_id());
+    /* 已关闭或控制 socket 已断开 → 回收。后者兜底"控制任务被阻塞写/半开
+     * 连接"导致 is_closed() 迟迟不置位、6KB 栈会话累积吃光内部堆。 */
+    if (session->is_closed() || !session->is_connected()) {
+      logger_.info("Removing session {} (closed={} connected={})", session->get_session_id(),
+                   session->is_closed(), session->is_connected());
+      if (!session->is_closed()) session->teardown();
       it = sessions_.erase(it);
     } else {
       ++it;
@@ -481,9 +512,16 @@ bool RtspServer::accept_task_function(std::mutex &m, std::condition_variable &cv
   {
     /* 双指标预检：总量 + 最大连续块。首版仅查总量 12KB 被现场击穿
      * （2026-11-09 14:29：检查通过后 8KB 控制任务栈仍创建失败——碎片化，
-     * 总量够但无连续大块）。会话需 control 8KB + session 8KB 栈 + 桩开销。 */
-    const size_t kHeapFloorTotal = 20 * 1024;
-    const size_t kHeapFloorBlock = 10 * 1024;
+     * 总量够但无连续大块）。会话需 control 6KB + session 6KB 栈 + 桩开销
+     * （2026-12-04 由 8KB 下调；本板运行期最大连续块稳定在 8704B）。 */
+    /* 2026-12-04 实测：本板运行数分钟后内部堆最大连续块稳定在 8704B
+     * （WiFi/CSI/httpd 的静态与小分配切碎），10KB 门槛会让 RTSP 在
+     * "空闲 28KB" 时也被永久拒绝。会话控制任务栈 8192B 从 8704B 块可分
+     * （TCB 走更小的块）；门槛降到 8192 是"最小可行"，总量仍守 20KB。 */
+    /* 24KB：2 路 MJPEG 时 ~28KB 可通过；3 路 MJPEG 时 ~20KB 直接
+     * 拒绝 RTSP（预算：3 MJPEG 或 2 MJPEG+RTSP，二者不可兼得）。 */
+    const size_t kHeapFloorTotal = 24 * 1024;
+    const size_t kHeapFloorBlock = 7 * 1024;
     size_t free_total = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     size_t free_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     if (free_total < kHeapFloorTotal || free_block < kHeapFloorBlock) {
@@ -494,7 +532,7 @@ bool RtspServer::accept_task_function(std::mutex &m, std::condition_variable &cv
   }
 
   // create a new session
-  auto session = std::make_unique<RtspSession>(
+  auto session = std::make_shared<RtspSession>(
       std::move(control_socket),
       RtspSession::Config{.server_address = fmt::format("{}:{}", server_address_, port_),
                           .rtsp_path = path_,
@@ -586,14 +624,12 @@ bool RtspServer::session_task_function(std::mutex &m, std::condition_variable &c
     return false;
   }
 
-#if defined(ESP_PLATFORM)
-  auto now = std::chrono::steady_clock::now();
-  if (now < backpressure_until_) {
-    logger_.warn("Skipping {} pending track packet batches while recovering from RTP backpressure",
-                 all_track_packets.size());
-    return false;
-  }
-#endif
+  /* 注意：这里曾经有"全局 backpressure 冷却"——任意一路 UDP send 报
+   * ENOBUFS 就把所有会话/轨道跳过若干百毫秒。实测（2026-12-04）它会让
+   * 同一台设备上的 TCP-interleaved 客户端整帧丢失（ffmpeg 报 missed
+   * packets / 无输出），因为 TCP 本身有流控、根本不需要被 UDP 的拥塞
+   * 连坐。改为只跳过 send 失败的那个会话本次剩余的包（下面对每个
+   * session 的 send_failed 分支），全局冷却仅用于统计/对端节流提示。 */
 
   logger_.debug("Sending frame data to clients");
 
@@ -602,11 +638,22 @@ bool RtspServer::session_task_function(std::mutex &m, std::condition_variable &c
   // send the latest frame to the client
   bool saw_backpressure = false;
   bool sent_packets = false;
+
+  /* 快照活跃会话后释放 session_mutex_ 再发送（2026-12-04）：旧代码在持有
+   * 全局 session_mutex_ 期间逐会话 send，任何一个客户端零窗口/挂死都会
+   * 把新连接的 accept/SETUP（也要这把锁）一起钉死——实测表现为 RTSP
+   * "能连上但 SETUP 超时"。shared_ptr 快照保证会话在发送期间不被析构。 */
+  std::vector<std::shared_ptr<RtspSession>> active_sessions;
   {
     std::lock_guard<std::mutex> lk(session_mutex_);
+    active_sessions.reserve(sessions_.size());
     for (auto &[sid, session_ptr] : sessions_) {
-      if (!session_ptr->is_active() || session_ptr->is_closed())
-        continue;
+      if (session_ptr && session_ptr->is_active() && !session_ptr->is_closed()) {
+        active_sessions.push_back(session_ptr);
+      }
+    }
+  }
+  for (auto &session_ptr : active_sessions) {
       bool send_failed = false;
 #if defined(ESP_PLATFORM)
       size_t burst_packets_sent = 0;
@@ -633,7 +680,7 @@ bool RtspServer::session_task_function(std::mutex &m, std::condition_variable &c
         if (send_failed)
           break;
       }
-    }
+  }
 #if defined(ESP_PLATFORM)
     if (saw_backpressure) {
       consecutive_backpressure_failures_++;
@@ -655,7 +702,6 @@ bool RtspServer::session_task_function(std::mutex &m, std::condition_variable &c
       }
     }
 #endif
-  }
   for (auto &tp : all_track_packets) {
     std::lock_guard<std::mutex> lock(tp.track->packets_mutex);
     if (!tp.track->recycled_batch) {

@@ -221,6 +221,24 @@ void crash_breaker_recovery_poll(uint32_t uptime_s)
     esp_restart();
 }
 
+void crash_breaker_reset(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(BRK_NS, NVS_READWRITE, &h) == ESP_OK) {
+        esp_err_t err = nvs_erase_all(h);
+        if (err == ESP_OK) {
+            nvs_commit(h);
+        }
+        nvs_close(h);
+        ESP_LOGW(TAG, "breaker state cleared (nvs_erase_all=%s)",
+                 esp_err_to_name(err));
+    } else {
+        ESP_LOGE(TAG, "breaker reset: NVS open failed");
+    }
+    s_limp    = false;
+    s_lan_try = false;
+}
+
 void crash_breaker_reassert(void)
 {
     if (!s_limp) {

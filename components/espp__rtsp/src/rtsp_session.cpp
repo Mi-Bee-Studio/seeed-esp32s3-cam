@@ -113,21 +113,21 @@ RtspSession::~RtspSession() {
 
 uint32_t RtspSession::get_session_id() const { return session_id_; }
 
-bool RtspSession::is_closed() const { return closed_; }
+bool RtspSession::is_closed() const { return closed_.load(std::memory_order_acquire); }
 
 bool RtspSession::is_connected() const {
   return control_socket_ && control_socket_->is_connected();
 }
 
-bool RtspSession::is_active() const { return session_active_; }
+bool RtspSession::is_active() const { return session_active_.load(std::memory_order_acquire); }
 
-void RtspSession::play() { session_active_ = true; }
+void RtspSession::play() { session_active_.store(true, std::memory_order_release); }
 
-void RtspSession::pause() { session_active_ = false; }
+void RtspSession::pause() { session_active_.store(false, std::memory_order_release); }
 
 void RtspSession::teardown() {
-  session_active_ = false;
-  closed_ = true;
+  session_active_.store(false, std::memory_order_release);
+  closed_.store(true, std::memory_order_release);
 }
 
 bool RtspSession::send_rtp_packet(int track_id, const RtpPacket &packet) {
@@ -464,12 +464,15 @@ bool RtspSession::handle_rtsp_play(std::string_view request) {
     return false;
   }
   logger_.info("RTSP PLAY request");
-  play();
   int code = 200;
   std::string message = "OK";
   std::string headers =
       "Session: " + std::to_string(session_id_) + "\r\n" + "Range: npt=0.000-\r\n";
-  return send_response(code, message, sequence_number, headers);
+  /* 先发 200 OK 再激活会话：旧顺序 play() 在前，喂流线程可能把 '$' RTP
+   * 帧插在响应之前，标准客户端（ffmpeg/NVR）会判为非法 RTSP 并 RST。 */
+  bool ok = send_response(code, message, sequence_number, headers);
+  if (ok) play();
+  return ok;
 }
 
 bool RtspSession::handle_rtsp_pause(std::string_view request) {

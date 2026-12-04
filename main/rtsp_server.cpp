@@ -210,8 +210,12 @@ extern "C" esp_err_t rtsp_server_init(void)
             .max_data_size = 1400,
             .log_level = espp::Logger::Verbosity::WARN,
             .accept_task_stack_size_bytes = 4096,
-            .session_task_stack_size_bytes = 8192,
-            .control_task_stack_size_bytes = 8192,
+            /* 6KB：会话/控制路径无大栈数组（RTSP 解析 + SDP + socket），
+             * 8KB 是上游默认。2026-12-04 内部 DRAM 预算实测：每会话省 2KB，
+             * 且 8.7KB 最大连续块可分（6144 栈 + TCB），降低 PIT-025 的
+             * std::thread 创建失败 abort 窗口。 */
+            .session_task_stack_size_bytes = 6144,
+            .control_task_stack_size_bytes = 6144,
             .auth_username = "",   /* 空 = 会话层免认证（espp check_auth 直接放行） */
             .auth_password = "",
             .auth_realm = "",

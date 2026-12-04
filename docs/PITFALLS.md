@@ -1616,6 +1616,23 @@ RTT 均值 177ms/峰值 525ms——**RSSI -40dBm 强信号下完全不合理**�
 
 ---
 
+### PIT-064 调度器 assert / 录制任务退出竞态（2026-12-04，seeed）
+
+**症状**：RTSP/MJPEG 客户端断开后数秒整机重启；串口
+`assert failed: prvSelectHighestPriorityTaskSMP tasks.c:3642
+(xTaskScheduled == 1)`，backtrace 全在 `vTaskSwitchContext/_frxt_dispatch`
+且带 `|<-CORRUPTED`，crash_breaker panic_cnt 递增。
+**真因**：recording_task / sd_writer_task 先置句柄 NULL 再 self-delete；
+`recorder_full_stop` 以句柄 NULL 判定退出，在 self-delete 窗口内
+`vQueueDelete(s_write_q)`，而 writer 仍阻塞在该队列 → 队列等待链表/就绪
+链表腐坏。WiFi 掉线触发的 MJPEG 断开 → preview 结束 → 停采集是最易复现
+时序。
+**修复**：两个任务在"最后一步"置 EventGroup 退出位（此后不再碰队列），
+full_stop 等两位齐后才 `vQueueDelete`；超时保留队列（宁泄漏不腐坏）。
+见 `main/video_recorder.c` 的 `REC_EXIT_RECORDER/WRITER`。
+**教训**：FreeRTOS 任务退出握手不要用"句柄=NULL"当完成信号；删除任何
+队列/信号量前，必须确认没有任务阻塞其上（EventGroup/join 后才释放）。
+
 ## 4. 新条目模板
 
 ```markdown

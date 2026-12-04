@@ -215,8 +215,8 @@ protected:
   size_t max_sessions_ = 0;
 
   espp::Logger::Verbosity session_log_level_{espp::Logger::Verbosity::WARN};
-  std::mutex session_mutex_;
-  std::unordered_map<int, std::unique_ptr<espp::RtspSession>> sessions_;
+  mutable std::mutex session_mutex_;
+  std::unordered_map<int, std::shared_ptr<espp::RtspSession>> sessions_;
 
   std::unique_ptr<Task> accept_task_;
   std::unique_ptr<Task> session_task_;
