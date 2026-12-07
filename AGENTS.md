@@ -770,3 +770,37 @@ assert；`Tmr Svc` 余量 1420B；`/api/logs` 日志环内容正常。
 **教训**：vprintf 钩子给**全系统每个任务**加栈开销，必须按最小栈任务
 （2KB）做预算；改日志格式/钩子后先跑 `AT+STKHWM` 看余量，不要只确认
 "控制台能打印"。
+
+## 2026-12-07：第二台 seeed（asus 节点，OV3660）接入管理
+
+**设备**：MAC `74:4d:bd:98:82:18`，挂在 notebook-asus 的 `/dev/ttyACM0`
+（serialtap 设备名同为 `esp32s3-jtag`，靠 peer 区分）。`SELFTEST:
+board=seeed-esp32s3-cam sensor=0x3660`——同型号板、不同传感器，驱动自动
+识别；分辨率被 `CAMERA_RES_BOARD_MAX` 钳到 **UXGA**（旧固件跑的 FHD）。
+
+**入网前的状态**：`v0.3.0-60-g0b4a3fd-dirty`（**2026-07-22**，落后 main
+207 个提交），没有 AT 控制台（`at_command.c` 9 月才加）、没有
+crash_breaker、TCP 窗口还是 6080。自 12-02 起连续 5 天连不上 WiFi
+（`retry 6962`），且无任何远程配置入口 → 只能串口救。
+旧 app 备份：`tmp/old-app-asus-board-20260722.bin`（3.8MB，两槽）。
+
+**已做**：停采集 → esptool 备份 → 全量刷 `v0.4.0-62-gad3b264`
+（bootloader/分区表/app×2/ota_data/spiffs，**不动 NVS**）→ 恢复采集。
+`AT+WIFI=MickeyBeeGT,<从 .129 NVS 取的同一份凭据>` 已落 `mibee_cfg`。
+注意：**`AT+WIFI?` 报的是"当前已连接"的 SSID**（见 `at_port_wifi_info`），
+离线时显示 `ssid:(unset)` 属正常，不代表配置没存进去。
+
+**遗留（硬件，非固件）**：刷完仍关联不上，`state: auth -> init (0x200)`
+每次**恰好 1.003s**（认证请求无响应，非密码错——WPA2 密码在后续四次握手
+才校验）。同位置 RSSI 对照（asus 网卡 vs 本板）：
+
+| SSID | asus | 本板 | 差 |
+|---|---|---|---|
+| MickeyBeeGT | -49 | -76 | 27 dB |
+| MickeyBeeGT3000 | -48 | -81 | 33 dB |
+| env-station | -69 | -82 | 13 dB |
+
+强信号统一低 24–33 dB、弱信号被 -83 底噪截平 = 天线/馈线损耗特征。
+**待现场处理**：检查 u.FL 天线（插了线缆会断开板载天线；悬空/损坏即
+此症状），或把板子移离笔记本金属机身/靠近 AP。凭据已持久化，天线好了
+会自动连上（退避 60s 无限重试）。
