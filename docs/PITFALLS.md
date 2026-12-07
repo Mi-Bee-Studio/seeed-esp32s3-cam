@@ -1633,6 +1633,34 @@ full_stop 等两位齐后才 `vQueueDelete`；超时保留队列（宁泄漏不�
 **教训**：FreeRTOS 任务退出握手不要用"句柄=NULL"当完成信号；删除任何
 队列/信号量前，必须确认没有任务阻塞其上（EventGroup/join 后才释放）。
 
+### PIT-065 日志钩子把栈缓冲塞进 2KB 定时器任务 → 调度器 assert（2026-12-07，seeed）
+
+**症状**：每天 **02:00 整**（路由器夜间重启）连续 3 次重启，随后 crash_breaker
+进 SAFE，09:31 才自愈；串口每次都是
+`assert failed: prvSelectHighestPriorityTaskSMP tasks.c:3642
+(xTaskScheduled == ((BaseType_t)1))`，backtrace 全在调度器、`|<-CORRUPTED`。
+**关键特征**：9/9 次崩溃都发生在 `wifi_manager: Retry N (network failures…)`
+这行日志之后 **7ms 内**，且第 2/3 次重启时设备根本没连上 AP、没有任何
+MJPEG/RTSP 客户端、录像任务也没启动——所以与录制/推流无关。
+**真因**：2026-12-04 为消除日志路径 malloc 抖动，把 vprintf 钩子改成
+`char tmp[512]` **栈**缓冲。而该日志由 FreeRTOS 软件定时器任务 `Tmr Svc`
+（`CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=2048`）打印——钩子等于给全系统
+每个任务加 512B 栈开销，定时器任务当场溢出（实测：日志前余量 1260B，
+该行日志本身要 784B，加 512B 缓冲 = 1296B > 1260B），向下踩坏相邻堆块
+（TCB/链表节点）→ 下一次上下文切换时调度器断言。
+**修复**：
+1. 钩子改用 **PSRAM 静态行缓冲 + 0 超时互斥**（拿不到锁就丢该行，控制台
+   输出不受影响），栈开销归零，顺带修掉两核并发写 `s_ring_head` 的竞态。
+2. `CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH` 2048 → **3072** 并落进
+   `sdkconfig.defaults`（余量 476B → 1420B）。
+3. 新增 `AT+WIFIDROP`（断链复现）与 `AT+STKHWM`（小栈任务高水位）两条板级
+   扩展命令——否则这条路径只能等真实 AP 重启才能回归。
+**验证**：`AT+WIFIDROP` ×4（含 2 路 MJPEG + RTSP 在挂）零重启零 assert；
+`Tmr Svc` 余量 1420B；日志环内容正常。
+**教训**：**vprintf 日志钩子的栈开销是全局税，必须按最小栈任务（2KB）做预算**。
+改日志格式/钩子后，用 `AT+STKHWM` 核对 `Tmr Svc`/`sys_evt` 余量，别只看
+控制台"能打印出来"就以为没事。
+
 ## 4. 新条目模板
 
 ```markdown

@@ -25,6 +25,7 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -41,13 +42,19 @@ static const char *TAG = "log_up";
 /* ---- RAM 日志环（PSRAM）------------------------------------------ */
 
 #define RING_SIZE (96u * 1024u)
-/* 单行上限：日志钩子在任意任务上下文调用，临时缓冲走栈而非 malloc——
- * 旧实现对每一行 vsnprintf(NULL,0) 后 malloc(len+1)（最长可达 96KB），
- * 高频日志（上传器/CSI/RTSP 拒绝）持续搅动内部 DRAM，是 PIT-062 期间
- * 内部堆碎片化（最大连续块 8.7KB < RTSP 10KB 门槛）的直接放大器。
- * 512B 足够容纳本仓最长的状态行；更长的行截断（诊断可接受）。 */
+/* 单行上限：日志钩子在任意任务上下文调用，临时缓冲**不能走栈**——
+ * 2026-12-04 曾改成 `char tmp[512]` 栈缓冲，结果 FreeRTOS 定时器任务
+ * （Tmr Svc，CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=2048B）打印
+ * `Retry N (network failures: …)` 时栈溢出，踩坏就绪链表 →
+ * `prvSelectHighestPriorityTaskSMP tasks.c:3642 (xTaskScheduled == 1)`
+ * 每日 02:00 AP 重启后必崩 3 连（2026-12-05/06/07 各 3 次，全部发生在
+ * 该行日志后 7ms 内）。教训：**vprintf 钩子等于给全系统每个任务加栈开销，
+ * 必须按最小栈任务（2KB）预算**。现改为 PSRAM 静态缓冲 + 0 超时互斥：
+ * 拿不到锁就丢这一行（控制台不受影响），既不占栈也不抖动堆。 */
 #define RING_LINE_MAX 512u
 static char *s_ring = NULL;
+static char *s_line = NULL;         /* 共享行缓冲（PSRAM，不占任何任务栈） */
+static SemaphoreHandle_t s_line_mtx = NULL;
 static size_t s_ring_head = 0;      /* 写入位置 */
 static size_t s_ring_used = 0;      /* 有效数据（≤RING_SIZE） */
 static size_t s_ring_total = 0;     /* 累计写入字节（饱和，用于判断回绕） */
@@ -67,19 +74,19 @@ static int ring_tee_vprintf(const char *fmt, va_list args)
         va_end(copy);
     }
 
-    if (s_ring) {
-        /* 栈缓冲 + 单次 vsnprintf：不碰堆，杜绝日志路径的 malloc 抖动。 */
-        char tmp[RING_LINE_MAX];
+    if (s_ring && s_line && s_line_mtx &&
+        xSemaphoreTake(s_line_mtx, 0) == pdTRUE) {
+        /* 共享缓冲 + 单次 vsnprintf：不碰堆、不占栈；两核并发时串行化。 */
         va_list copy2;
         va_copy(copy2, args);
-        int n = vsnprintf(tmp, sizeof(tmp), fmt, copy2);
+        int n = vsnprintf(s_line, RING_LINE_MAX, fmt, copy2);
         va_end(copy2);
         if (n > 0) {
             size_t len = (size_t)n;
-            if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;   /* 超长行截断 */
+            if (len >= RING_LINE_MAX) len = RING_LINE_MAX - 1;   /* 超长行截断 */
             /* 追加到环（顺序写，满后从头覆盖） */
             for (size_t i = 0; i < len; i++) {
-                s_ring[s_ring_head] = tmp[i];
+                s_ring[s_ring_head] = s_line[i];
                 s_ring_head = (s_ring_head + 1) % RING_SIZE;
             }
             if (len > (size_t)-1 - s_ring_total) {
@@ -89,6 +96,7 @@ static int ring_tee_vprintf(const char *fmt, va_list args)
             }
             s_ring_used = (s_ring_total < RING_SIZE) ? s_ring_total : RING_SIZE;
         }
+        xSemaphoreGive(s_line_mtx);
     }
     return ret;
 }
@@ -102,6 +110,19 @@ bool log_upload_ring_init(void)
     }
     if (!s_ring) {
         ESP_LOGE(TAG, "ring alloc failed (96KB)");
+        return false;
+    }
+    s_line = (char *)heap_caps_malloc(RING_LINE_MAX, MALLOC_CAP_SPIRAM);
+    if (!s_line) {
+        s_line = (char *)heap_caps_malloc(RING_LINE_MAX, MALLOC_CAP_8BIT);
+    }
+    if (!s_line) {
+        ESP_LOGE(TAG, "line buffer alloc failed (512B)");
+        return false;
+    }
+    s_line_mtx = xSemaphoreCreateMutex();
+    if (!s_line_mtx) {
+        ESP_LOGE(TAG, "line mutex create failed");
         return false;
     }
     s_orig_vprintf = esp_log_set_vprintf(ring_tee_vprintf);

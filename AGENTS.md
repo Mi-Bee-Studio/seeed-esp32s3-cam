@@ -729,3 +729,44 @@ SSID=MickeyBeeGT，而现网已改名 MickeyBeeGT3000（-63dBm ch13；MickeyBeeG
 线程（新连接 SETUP 已不被全局锁拖死）；3 路 MJPEG 与 RTSP 不可兼得（内部
 DRAM 预算）；MickeyBeeGT3000 弱信号（-63dBm）会掉线，优先 MickeyBeeGT
 （-29dBm）。
+
+## 2026-12-07：每日 02:00 三连崩 = 日志钩子栈溢出（PIT-065，已烧录验证）
+
+**现场**：12-05/06/07 连续三天 **02:00:1x** 各崩 3 次（每次间隔 13.4s，
+第 4 次进 SAFE，03:00 LAN-try、03:31 RESTORE），串口全是
+`prvSelectHighestPriorityTaskSMP tasks.c:3642 (xTaskScheduled == 1)`。
+02:00 是路由器夜间重启时刻；`4303f2d` 的录制退出竞态修复**没有失效**——
+第 2/3 次崩溃时设备连 AP 都没连上，没有 MJPEG/RTSP 客户端，录像任务未启动。
+
+**定位方法**：把 9 次崩溃的前一行日志对齐 → 全部是
+`wifi_manager: Retry N (network failures: …, interval 3000 ms)`，且崩溃在
+7ms 内。这行日志跑在 **FreeRTOS 软件定时器任务**（`Tmr Svc`，
+`CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=2048`）里。回看 12-04 的改动：
+日志环钩子为了去掉 per-line malloc，改成了 `char tmp[512]` **栈**缓冲。
+
+**实测证据**（`AT+STKHWM`）：
+| 状态 | Tmr Svc 余量 |
+|---|---|
+| 日志前 | 1260 B |
+| 该行日志自身消耗 | 784 B |
+| 12-04 版本额外栈缓冲 | +512 B → 合计 1296 B **> 1260 B** |
+
+溢出部分向下踩坏相邻堆块（TCB/链表节点），下一次上下文切换即断言。
+
+**修复**：
+1. `log_upload.c` 钩子改 **PSRAM 静态行缓冲 + 0 超时互斥**（抢不到锁就丢
+   该行，控制台不受影响）——栈开销归零，顺带消除两核并发写 `s_ring_head`
+   的竞态。
+2. `CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH` 2048→**3072**，写进
+   `sdkconfig.defaults`（clean build 复现性：删 sdkconfig 重建后 diff 仅
+   该键变化）。余量 476B → 1420B。
+3. 新增板级扩展 **`AT+WIFIDROP`**（主动断 STA，复现 AP 重启路径；不改配置、
+   自动重连）与 **`AT+STKHWM`**（`Tmr Svc`/`sys_evt`/`ipc1`/`esp_timer`
+   栈高水位，字节）。没有前者就只能等真实 AP 重启才能回归这条路径。
+
+**验证**：`AT+WIFIDROP` ×4（其中一次挂着 2 路 MJPEG + RTSP）零重启零
+assert；`Tmr Svc` 余量 1420B；`/api/logs` 日志环内容正常。
+
+**教训**：vprintf 钩子给**全系统每个任务**加栈开销，必须按最小栈任务
+（2KB）做预算；改日志格式/钩子后先跑 `AT+STKHWM` 看余量，不要只确认
+"控制台能打印"。

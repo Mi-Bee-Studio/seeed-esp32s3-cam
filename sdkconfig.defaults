@@ -93,6 +93,12 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_FREERTOS_MAX_TASK_NAME_LEN=16
 CONFIG_FREERTOS_DEFAULT_TASK_STACK_SIZE=4096
 CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
+# FreeRTOS 软件定时器任务（"Tmr Svc"）默认 2048B。wifi_manager 的重连定时器
+# 回调要打一行 ESP_LOGI（esp_log→newlib vfprintf→VFS 共 ~780B），实测余量仅
+# 476B。日志钩子/格式串再加长就会静默打穿栈、踩坏就绪链表（2026-12-05/06/07
+# 每日 02:00 AP 重启后 prvSelectHighestPriorityTaskSMP assert 三连的根因）。
+# 加 1KB 余量：这条路径失败一次 = 相机进 SAFE 90 分钟，代价完全值得。
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3072
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 
 # Partition table
