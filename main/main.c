@@ -252,6 +252,11 @@ static void sd_monitor_task(void *arg)
      * sdmmc_card_init 连续 0x107 超时 → storage_check() 永远 FAIL 且无
      * 边沿可触发重挂载。每 60s 慢速重试一次（卡常在数分钟内自行恢复）。 */
     int remount_retry_ticks = 0;
+    /* 失败退避阶梯（tick=10s）：60s → 2min → 5min → 10min 封顶。
+     * 没插卡时旧实现每 60s 硬试一次，sdmmc 驱动每次刷 2 行 ERROR，
+     * 约 3000 行/天，96KB 日志环 5h 就被冲掉（故障现场全没了）。
+     * 插卡恢复仍能在 ≤10min 内被发现；成功即回落到 60s 快重试。 */
+    int remount_backoff_ticks = 6;
 
     ESP_LOGI(TAG, "SD monitor started");
 
@@ -261,14 +266,23 @@ static void sd_monitor_task(void *arg)
         bool now_available = (storage_check() == ESP_OK);
         bool just_remounted = false;
 
-        if (!now_available && ++remount_retry_ticks >= 6) {
+        if (!now_available && ++remount_retry_ticks >= remount_backoff_ticks) {
             remount_retry_ticks = 0;
             if (storage_remount() == ESP_OK) {
                 now_available = (storage_check() == ESP_OK);
                 just_remounted = true;
+                remount_backoff_ticks = 6;
+            } else if (remount_backoff_ticks < 12) {
+                remount_backoff_ticks = 12;
+            } else if (remount_backoff_ticks < 30) {
+                remount_backoff_ticks = 30;
+            } else if (remount_backoff_ticks < 60) {
+                remount_backoff_ticks = 60;
             }
+            ESP_LOGI(TAG, "SD remount retry: next in %d0s", remount_backoff_ticks);
         } else if (now_available) {
             remount_retry_ticks = 0;
+            remount_backoff_ticks = 6;
         }
 
         if (prev_available && !now_available) {

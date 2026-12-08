@@ -518,10 +518,18 @@ bool RtspServer::accept_task_function(std::mutex &m, std::condition_variable &cv
      * （WiFi/CSI/httpd 的静态与小分配切碎），10KB 门槛会让 RTSP 在
      * "空闲 28KB" 时也被永久拒绝。会话控制任务栈 8192B 从 8704B 块可分
      * （TCB 走更小的块）；门槛降到 8192 是"最小可行"，总量仍守 20KB。 */
-    /* 24KB：2 路 MJPEG 时 ~28KB 可通过；3 路 MJPEG 时 ~20KB 直接
-     * 拒绝 RTSP（预算：3 MJPEG 或 2 MJPEG+RTSP，二者不可兼得）。 */
-    const size_t kHeapFloorTotal = 24 * 1024;
-    const size_t kHeapFloorBlock = 7 * 1024;
+    /* 2026-12-08 实测修正：本板空闲内部堆稳定在 **23559B**（1s 采样 24 次，
+     * 瞬态下探 21.5-22.8KB），而 feed 任务（rtsp_video/audio，6KB×2）在
+     * server_start 时就已常驻——**新连接只需 6KB 控制任务栈**。24KB 门槛
+     * 比空闲基线还高，导致 RTSP 在无人去看时也随机被拒（13:40 实测
+     * total=19427B / 21387B < 24576B），NVR 侧表现为"偶尔连不上"。
+     * 20KB = 6KB 控制栈 + 14KB 余量，空闲与 1 路 MJPEG（~21KB）都能进。
+     * 块门槛对齐真实需求：控制任务栈 6144B + TCB/对齐余量 512B = 6656B。
+     * 2 路 MJPEG 时实测最大连续块 6656B，旧 7168B 门槛差 512B 把 RTSP 挡在
+     * 门外（13:52 实测 total=24615B 却 block=6656B 被拒）。分配失败时
+     * espp Task::start() 返回 false，连接按既有路径优雅关闭，不会 abort。 */
+    const size_t kHeapFloorTotal = 20 * 1024;
+    const size_t kHeapFloorBlock = 6656;
     size_t free_total = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     size_t free_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     if (free_total < kHeapFloorTotal || free_block < kHeapFloorBlock) {

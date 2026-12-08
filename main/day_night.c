@@ -46,6 +46,17 @@ static const char *TAG = "day_night";
 #define DN_IR_BRIGHT_LUMA    160
 #define DN_CONFIRM_SAMPLES   2
 
+/* 环境光探针（2026-12-08）：黑白 + IR 点亮时画面 luma 恒在 ~110，永远落在
+ * [DARK 40, IR_BRIGHT 160] 死带里——白天也无从判亮，实测 2026-12-07 16:02
+ * 切黑白后锁死 21 小时（整夜 + 整个白天），IR 灯一直亮。修法：黑白期间每
+ * DN_PROBE_PERIOD_S 关 IR 1.2s 采一次"纯环境光"，越过亮阈值就切彩色；
+ * 否则恢复 IR。首次探针在启动后 DN_PROBE_FIRST_S 内完成（重启即自纠）。 */
+#define DN_PROBE_FIRST_S     30
+#define DN_PROBE_PERIOD_S    600
+#define DN_PROBE_SETTLE_MS   1200
+/* hold 日志降频：每 10s 一条 → 每 60s 一条（日志环 96KB 原本约 6h 被冲掉） */
+#define DN_HOLD_LOG_EVERY    6
+
 /* 1/8 解码输出缓冲上限：UXGA(1600x1200)/8 = 200x150x3 = 90KB */
 #define DN_RGB_MAX_BYTES     (96u * 1024u)
 
@@ -59,6 +70,7 @@ static struct {
     uint32_t      samples;
     uint32_t      switches;
     int           confirm_cnt;     /* 同向确认计数（负=暗向，正=亮向） */
+    TickType_t    probe_due;       /* 下一次环境光探针的刻度（0=未排期） */
     /* 解码工作区（PSRAM，惰性分配） */
     uint8_t      *rgb;
     size_t        rgb_cap;
@@ -127,6 +139,20 @@ static int sample_luma(void)
     return (int)(acc >> 8) / (n > 0 ? n : 1);
 }
 
+/* 关 IR 采一次纯环境光；返回 luma（<0 采样失败）。采样失败也会恢复 IR。 */
+static int probe_ambient(void)
+{
+    flash_led_set_brightness(0);
+    vTaskDelay(pdMS_TO_TICKS(DN_PROBE_SETTLE_MS));   /* 等 AEC 收敛 */
+    int luma = sample_luma();
+    ESP_LOGI(TAG, "ambient probe (IR off): luma=%d thr=%d", luma, DN_BRIGHT_LUMA);
+    if (luma > DN_BRIGHT_LUMA) {
+        return luma;                                  /* 调用方切彩色，IR 保持灭 */
+    }
+    flash_led_set_brightness(config_get()->ir_brightness);
+    return luma;
+}
+
 static void apply_effect(dn_effective_t eff)
 {
     esp_err_t ret = camera_set_day_night(eff == DN_EFFECT_BW ? 1 : 0);
@@ -180,6 +206,25 @@ static void dn_task(void *arg)
         s_dn.luma = luma;
         s_dn.samples++;
 
+        /* 黑白期间周期探环境光（IR 回授把亮阈值顶到 160，常规采样永远判不出白天） */
+        if (s_dn.effective == DN_EFFECT_BW && flash_led_is_on()) {
+            TickType_t now = xTaskGetTickCount();
+            if (s_dn.probe_due == 0) {
+                s_dn.probe_due = now + pdMS_TO_TICKS(DN_PROBE_FIRST_S * 1000);
+            }
+            if ((int32_t)(now - s_dn.probe_due) >= 0) {
+                s_dn.probe_due = now + pdMS_TO_TICKS(DN_PROBE_PERIOD_S * 1000);
+                int amb = probe_ambient();
+                if (amb > DN_BRIGHT_LUMA) {
+                    s_dn.luma = amb;
+                    s_dn.confirm_cnt = 0;
+                    apply_effect(DN_EFFECT_COLOR);
+                    flash_led_set_brightness(0);
+                    continue;   /* 本周期已定案，跳过常规判定 */
+                }
+            }
+        }
+
         /* 迟滞 + 确认计数：暗向累计 -N、亮向累计 +N 才切换（IR 激活时亮阈值抬档防回授） */
         const int bright_thr = flash_led_is_on() ? DN_IR_BRIGHT_LUMA : DN_BRIGHT_LUMA;
         if (luma < DN_DARK_LUMA) {
@@ -200,7 +245,7 @@ static void dn_task(void *arg)
         }
         if (want != s_dn.effective || !s_dn.probed) {
             apply_effect(want);
-        } else {
+        } else if ((s_dn.samples % DN_HOLD_LOG_EVERY) == 0) {
             ESP_LOGI(TAG, "luma=%d hold %s", luma,
                      s_dn.effective == DN_EFFECT_BW ? "BW" : "color");
         }

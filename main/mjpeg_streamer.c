@@ -408,8 +408,12 @@ static void mjpeg_listen_task(void *arg)
             size_t free_total = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
             size_t free_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
             bool rtsp_active = rtsp_server_client_count() > 0;
-            if (rtsp_active && s_client_count >= 2) {
-                ESP_LOGW(TAG, "Rejecting stream client: RTSP active, MJPEG cap 2 "
+            /* 2026-12-08 实测：RTSP 在场时 2 路 MJPEG 会把空口打满，
+             * RTSP interleaved 发送进入 backpressure（丢整帧/流错位），
+             * ffmpeg 成功率只有 1/3；1 路 MJPEG 时 3/3 稳定。宁可让第二路
+             * 浏览器收到确定的 503，也不要让 NVR 的 RTSP 变成抽奖。 */
+            if (rtsp_active && s_client_count >= 1) {
+                ESP_LOGW(TAG, "Rejecting stream client: RTSP active, MJPEG cap 1 "
                               "(total %uB block %uB)",
                          (unsigned)free_total, (unsigned)free_block);
                 const char *reject_rtsp =

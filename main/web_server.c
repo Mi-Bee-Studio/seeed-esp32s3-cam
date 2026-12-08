@@ -2219,6 +2219,12 @@ static cJSON *camera_state_json(void)
     /* 契约扩展（2026-09-04）：画质滑杆边界由板端声明，前端据此钳制输入 */
     cJSON_AddNumberToObject(data, "quality_min", CAMERA_QUALITY_MIN);
     cJSON_AddNumberToObject(data, "quality_max", CAMERA_QUALITY_MAX);
+    /* 契约 v2.4（2026-12-08）：ISP 画质旋钮回显——缺省时 SPA 会隐藏这四行；
+     * 2026-12-08 之前本响应没这几个键，滑杆从来没显示过（也没落过 ISP）。 */
+    cJSON_AddNumberToObject(data, "cam_brightness", (double)cfg->cam_brightness);
+    cJSON_AddNumberToObject(data, "cam_contrast", (double)cfg->cam_contrast);
+    cJSON_AddNumberToObject(data, "cam_saturation", (double)cfg->cam_saturation);
+    cJSON_AddNumberToObject(data, "cam_sharpness", (double)cfg->cam_sharpness);
     cJSON_AddNumberToObject(data, "cam_fps", (double)cfg->cam_fps);
     cJSON_AddBoolToObject(data, "cam_vflip", cfg->cam_vflip);
     cJSON_AddBoolToObject(data, "cam_hmirror", cfg->cam_hmirror);
@@ -2298,6 +2304,31 @@ static esp_err_t api_camera_post_handler(httpd_req_t *req)
         cfg->cam_vflip = item->valueint != 0;
     if ((item = cJSON_GetObjectItem(json, "cam_hmirror")))
         cfg->cam_hmirror = item->valueint != 0;
+    /* 画质旋钮（契约 v2.4，-2..+2）：2026-12-08 起真正落 ISP；
+     * 此前只存 NVS/回显，SPA 滑杆无效。 */
+    bool image_changed = false;
+    const struct { const char *key; int8_t *dst; } img_keys[] = {
+        { "cam_brightness", &cfg->cam_brightness },
+        { "cam_contrast",   &cfg->cam_contrast },
+        { "cam_saturation", &cfg->cam_saturation },
+        { "cam_sharpness",  &cfg->cam_sharpness },
+    };
+    for (size_t i = 0; i < sizeof(img_keys) / sizeof(img_keys[0]); i++) {
+        if ((item = cJSON_GetObjectItem(json, img_keys[i].key))) {
+            int val = item->valueint;
+            if (val < -2 || val > 2) {
+                char msg[80];
+                snprintf(msg, sizeof(msg), "Invalid %s (must be -2..2)", img_keys[i].key);
+                cJSON_Delete(json);
+                config_unlock();
+                return json_error(req, msg, HTTPD_400_BAD_REQUEST);
+            }
+            if (*img_keys[i].dst != (int8_t)val) {
+                *img_keys[i].dst = (int8_t)val;
+                image_changed = true;
+            }
+        }
+    }
     if ((item = cJSON_GetObjectItem(json, "day_night_mode"))) {
         int val = item->valueint;
         if (val < 0 || val > 2) {
@@ -2331,6 +2362,7 @@ static esp_err_t api_camera_post_handler(httpd_req_t *req)
      * 响应带 ignored 键集（本 handler 实际消费的键即已知集） */
     static const char *known_keys[] = {
         "cam_framesize", "cam_quality", "cam_vflip", "cam_hmirror",
+        "cam_brightness", "cam_contrast", "cam_saturation", "cam_sharpness",
         "day_night_mode", "ir_gpio", "ir_brightness",
     };
     cJSON *ignored = cJSON_CreateArray();
@@ -2354,6 +2386,9 @@ static esp_err_t api_camera_post_handler(httpd_req_t *req)
     /* 立即生效：翻转/镜像/日夜模式/画质（OV5640 set_quality 单寄存器写，安全） */
     camera_set_flip(cfg->cam_vflip, cfg->cam_hmirror);
     camera_set_day_night(cfg->day_night_mode);
+    if (image_changed) {
+        camera_apply_image_settings();   /* 滑杆改动热生效 */
+    }
     flash_led_set_gpio(cfg->ir_gpio);   /* 契约 v2.2：IR 脚热切换（同脚幂等） */
     /* 契约 v2.3：档位立即生效（灯亮着则当场调光；自动模式引擎 ≤10s 内
      * 也会按新档位重申——白天/灯灭时无可见动作，下次点灯即用新档） */

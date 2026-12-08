@@ -816,3 +816,68 @@ SSID=`MiBee Cam-8219`）。20–30cm 外的 asus 网卡扫到 **24 个 BSS**（�
 **现场验证**：往 u.FL 口插一根随便什么 2.4GHz 天线——信号恢复 = 开关卡住；
 仍无改善 = 板子 RF 前端损坏，换板。凭据已持久化，RF 好了会自动连上
 （退避 60s 无限重试）。
+
+## 2026-12-08：画质优化 + 日志可诊断性（q11 / 锐度转正 / 昼夜探针）
+
+**画质三件事**：
+1. **昼夜引擎锁死黑白 21 小时**（12-07 16:02 切 BW 后，到 12-08 13:22 一直是
+   黑白 + IR 灯常亮）。根因：IR 点亮后画面 luma 恒 ~110，稳稳落在
+   `[DN_DARK_LUMA=40, DN_IR_BRIGHT_LUMA=160]` 死带里 → `confirm_cnt` 永远
+   归 0，白天也无从判亮。修：黑白期间每 **10min 关 IR 1.2s** 采一次纯环境光
+   （`probe_ambient`），越过 65 就切彩色并释放 IR；首次探针在启动后 30s。
+   实测（手动 BW → 切自动）：40s 内回彩色，日志
+   `ambient probe (IR off): luma=114 thr=65` → `auto switch -> color`。
+   顺带修：`camera_set_day_night(mode=2)` 现在直接返回——旧行为在每次
+   `POST /api/camera` 都走"恢复彩色"分支，夜间改任何相机参数画面会闪彩色
+   ≤10s。
+2. **画质旋钮转正**：`cam_brightness/contrast/saturation/sharpness` 在
+   NVS + `POST /api/camera` + SPA 里存在已久，但 **`GET /api/camera` 从不
+   回显**（SPA 见不到键就把整行 `hidden`）**而且值从未写进传感器**——
+   四根滑杆从来没显示过，更没生效。现在：init 末尾 + POST 改动都调
+   `camera_apply_image_settings()` 落 ISP；黑白时跳过饱和度（OV5640 的黑白
+   实现就是清零 CMX 色度行，写饱和度会破坏黑白）。实测锐度边缘方差
+   （1280x720 同场景）：-1→98.2、0→103.5、**+1→110.2**、+2→113.2，
+   默认 +1。
+3. **默认 JPEG 质量 18 → 11**（设备侧 13→11；比较值越小越好）。同场景
+   单帧：q13 38.5KB / q12 39.2KB / **q11 43.0KB** / q10 44.6KB
+   → 比 q13 只 +12% 带宽（@12fps ≈4.1Mbps）。q10 留给 UI 手动。
+
+**日志可诊断性**（96KB 环此前约 5h 被冲掉，故障现场留不住）：
+4. `day_night` 的 `luma=N hold X` 从 **10s 一条降到 60s 一条**
+   （`DN_HOLD_LOG_EVERY=6`，约 -86% 行数）。
+5. SD 重挂载失败退避 **60s → 2min → 5min → 10min**（成功即回落 60s）。
+   没插卡时原实现每 60s 硬试一次，`vfs_fat_sdmmc` 每次刷 2 行 ERROR，
+   ~3000 行/天；插卡恢复仍在 ≤10min 内被发现。
+
+**02:00 现场验证（12-08）**：路由器夜间重启 → WiFi 断 → retry 1/2/3/4 →
+02:01:08 自己连回，**0 assert / 0 重启**。12-04（录制退出竞态）与
+12-07（日志钩子栈溢出）两次修复在真实场景收口。
+
+6. **RTSP 准入门槛按实测修正**（`components/espp__rtsp/src/rtsp_server.cpp`）：
+   旧 24KB/7KB 是 12-07 在"空闲 30KB"时定的；12-08 实测本板空闲内部堆
+   只有 **23559B**（1s×24 采样，瞬态 21.5-22.8KB），门槛比基线还高 →
+   **没人看的时候 RTSP 也在随机被拒**（13:40 实测 total=19427/21387B
+   < 24576B），NVR 侧就是"偶尔连不上"。而 feed 任务（rtsp_video/audio
+   6KB×2）在 server_start 时已常驻，**新连接只需 6KB 控制任务栈**。
+   现改为 **20KB / 6656B**：空闲与 1 路 MJPEG 稳定通过；2 路 MJPEG 时
+   实测最大连续块恰好 6656B（旧 7168 差 512B 被拒）。分配失败走
+   `Task::start()` 返回 false 的既有优雅路径。
+7. **组合预算收紧为"RTSP + 1 路 MJPEG"**（`mjpeg_streamer.c`）。内存门槛
+   过了不代表链路能过：2 路 MJPEG（q11 ≈4.1Mbps/路）+ RTSP 把空口打满，
+   RTSP interleaved 发送进 backpressure → ffmpeg 成功率实测只有 **1/3**
+   （3 轮 soak：183/0/183）。改为 RTSP 在场时 MJPEG 上限 2→**1**，第二路
+   浏览器拿到确定的 **503**（理由入日志），实测 **1 MJPEG + RTSP 3/3**。
+   单独 2-3 路 MJPEG 不受影响。
+
+**已知未修（下一刀）**：`managed_components/espp__socket` 的
+`TcpSocket::transmit()` 只调一次 `write()` 且**把短写当成功**（`>=0` 即
+return true）——TCP-interleaved 帧被截断后客户端流永久错位，正是
+"RTSP 偶尔 Invalid data / 拉不出帧"的另一半根因。正确修法是 write-all
+循环 + 截止时间，并把 `espp__socket` 像 `espp__rtsp` 一样 vendor 进
+`components/`（`main/idf_component.yml` 里 `espp/socket` 的依赖需同步
+改成本地组件）。本次未做：CMake 组件名/REQUIRES 解析要一起动，风险与
+收益不匹配，留作独立改动。
+
+**验证口径**：`GET /api/camera` 四键齐全且非 null；`Image settings: ...
+applied 4/4` 在 boot 与每次 POST 后出现；`ambient probe` 日志；
+RTSP 0 路/1 路 MJPEG 均 3/3；第 2 路 MJPEG 得 503；组合负载零重启零 assert。

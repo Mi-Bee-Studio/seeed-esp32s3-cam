@@ -185,10 +185,11 @@ static void apply_defaults(cam_config_t *cfg)
     strlcpy(cfg->timezone, "CST-8", sizeof(cfg->timezone));
     cfg->ntp_server1[0] = '\0';   /* 契约 v2.1：空 = 内置公网池 */
     cfg->ntp_server2[0] = '\0';
-    /* 板级覆盖（§5，OV5640 热调优 PIT-016）：SVGA / fps12 / q18 */
+    /* 板级覆盖（§5，OV5640 热调优 PIT-016）：SVGA / fps12 / q11
+     * 2026-12-08：q18 → q11（实测帧仅 +12%，画质明显更实；仍留带宽余量） */
     cfg->cam_framesize = CAMERA_RES_SVGA;
     cfg->cam_fps = 12;
-    cfg->cam_quality = 18;
+    cfg->cam_quality = 11;
     cfg->cam_vflip = false;
     cfg->cam_hmirror = false;
     cfg->cam_brightness = 0;
