@@ -22,5 +22,10 @@ dependencies:
   # TCP interleaved, max_sessions, mbedtls REQUIRES) — do not re-add here.
   # Its former private dependencies are declared directly instead:
   espp/base_component: '*'
-  espp/socket: '*'
+  # 2026-12-08：espp/socket 已 vendor 到 components/espp__socket
+  # （补 tcp_socket.cpp transmit 的 write-all，PIT-069），用 override_path
+  # 让组件管理器直接用本地副本而不是下载注册表版本。
+  espp/socket:
+    version: '*'
+    override_path: ../components/espp__socket
   espp/task: '*'

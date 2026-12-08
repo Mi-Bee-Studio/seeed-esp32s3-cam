@@ -200,7 +200,11 @@ idf.py fullclean && idf.py set-target esp32s3 && idf.py build
 - **Permission**: User must be in `uucp` group (or dialout on Debian/Ubuntu)
 - **Vendored espp__rtsp**: the RTSP component lives in `components/espp__rtsp/` (NOT
   managed_components) — heavily patched: digest auth (mbedtls), TCP-interleaved RTP,
-  max_sessions cap. `components/` shadows the registry version, so builds are identical
+  max_sessions cap.
+- **Vendored espp__socket（2026-12-08）**: `components/espp__socket/`，
+  唯一改动是 `tcp_socket.cpp::transmit()` 的 write-all（PIT-069）。通过
+  `main/idf_component.yml` 的 `espp/socket: {override_path: ../components/espp__socket}`
+  生效；改这个组件时别再往 `managed_components/` 里改（会被覆盖）。 `components/` shadows the registry version, so builds are identical
   locally and in CI. Do NOT re-add `espp/rtsp` to `main/idf_component.yml`; its deps
   (base_component/socket/task) are declared directly instead, and `main/CMakeLists.txt`
   REQUIRES `espp__rtsp` explicitly. Edit the vendored copy in place.
@@ -869,14 +873,16 @@ SSID=`MiBee Cam-8219`）。20–30cm 外的 asus 网卡扫到 **24 个 BSS**（�
    浏览器拿到确定的 **503**（理由入日志），实测 **1 MJPEG + RTSP 3/3**。
    单独 2-3 路 MJPEG 不受影响。
 
-**已知未修（下一刀）**：`managed_components/espp__socket` 的
-`TcpSocket::transmit()` 只调一次 `write()` 且**把短写当成功**（`>=0` 即
-return true）——TCP-interleaved 帧被截断后客户端流永久错位，正是
-"RTSP 偶尔 Invalid data / 拉不出帧"的另一半根因。正确修法是 write-all
-循环 + 截止时间，并把 `espp__socket` 像 `espp__rtsp` 一样 vendor 进
-`components/`（`main/idf_component.yml` 里 `espp/socket` 的依赖需同步
-改成本地组件）。本次未做：CMake 组件名/REQUIRES 解析要一起动，风险与
-收益不匹配，留作独立改动。
+8. **espp socket 短写修复（PIT-069，已 vendor）**：`TcpSocket::transmit()`
+   原来只调一次 `write()` 且判据 `n >= 0`——**短写也算成功**，TCP-interleaved
+   的 `$`+channel+len 帧被截断后客户端流永久错位（"偶发 Invalid data /
+   长时间拉不出帧，重连才好"的另一半根因）。现把 `espp__socket` vendor 到
+   `components/espp__socket`（与 `espp__rtsp` 同套路），`transmit()` 改成
+   **write-all**：短写续写剩余字节、`EINTR` 重试、`EAGAIN` 在
+   `SO_SNDTIMEO=2s` 下重试、总截止 5s；仍未写完则标记断开返回 false
+   （调用方丢会话，客户端重连），绝不把半帧当成功。
+   `main/idf_component.yml` 的 `espp/socket` 用 **`override_path`** 指向本地
+   副本（注册表版本不再下载）。
 
 **验证口径**：`GET /api/camera` 四键齐全且非 null；`Image settings: ...
 applied 4/4` 在 boot 与每次 POST 后出现；`ambient probe` 日志；

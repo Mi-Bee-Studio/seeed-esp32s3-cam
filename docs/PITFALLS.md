@@ -1714,7 +1714,7 @@ IR 满档时画面 luma 稳定在 ~110——既不低于"暗"阈值 40，也不�
 诡异症状，比稳定失败更难查；③**先量基线再定门槛**，且量的时候要
 1s 级采样看瞬态，不要只抓一个点。
 
-### PIT-069 espp TcpSocket::transmit 把短写当成功 → interleaved 流错位（2026-12-08，seeed，**未修**）
+### PIT-069 espp TcpSocket::transmit 把短写当成功 → interleaved 流错位（2026-12-08，seeed，**已修**）
 
 **症状**：RTSP TCP-interleaved 客户端（ffmpeg/NVR）偶发
 `Invalid data found when processing input` 或长时间拉不到帧，重连后又能好；
@@ -1727,10 +1727,12 @@ IR 满档时画面 luma 稳定在 ~110——既不低于"暗"阈值 40，也不�
 （例如同时 2 路 MJPEG）短写概率越高，这就是"时好时坏"的来源。
 **缓解（已做）**：RTSP 在场时 MJPEG 上限降到 1，避免空口被打满把短写
 概率推高；内存门槛按实测基线修正（PIT-068）。
-**正解（待做）**：`transmit()` 改 write-all 循环（`EINTR` 重试、
-`EAGAIN` 带截止时间轮询），并把 `espp__socket` vendor 进 `components/`
-（与 `espp__rtsp` 同一套路，`main/idf_component.yml` 的 `espp/socket`
-依赖同步改为本地组件）。
+**正解（已做）**：`espp__socket` vendor 到 `components/espp__socket`，
+`transmit()` 改 write-all 循环：短写续写剩余字节、`EINTR` 重试、
+`EAGAIN`/`EWOULDBLOCK` 在 `SO_SNDTIMEO=2s` 下重试、总截止 5s；仍未写完
+则 `connected_=false` 并返回 false（丢会话让客户端重连），**绝不把半帧
+当成功**。`main/idf_component.yml` 用 `override_path` 指向本地副本
+（`version: '*'` + `override_path: ../components/espp__socket`）。
 **教训**：POSIX `write()` 在阻塞 socket 上**允许短写**；凡是"写整个协议帧"
 的地方都必须循环写到完（或明确放弃并断开会话），绝不能"返回非负 = 成功"。
 
