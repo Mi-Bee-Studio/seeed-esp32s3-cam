@@ -940,6 +940,12 @@ async function loadConfig() {
     }
     if (d.device_name !== undefined) $('device-name').value = d.device_name || '';
     if (d.timezone !== undefined) $('timezone').value = d.timezone || '';
+    if (d.allow_ap_fallback !== undefined) { $('row-ap-fallback').hidden = false; setToggle('ap-fallback', d.allow_ap_fallback); }
+    if (d.record_on_boot !== undefined || d.sd_log_enabled !== undefined) {
+        $('storage-cfg-card').hidden = false;
+        if (d.record_on_boot !== undefined) { $('row-record-on-boot').hidden = false; setToggle('record-on-boot', d.record_on_boot); }
+        if (d.sd_log_enabled !== undefined) { $('row-sd-log').hidden = false; setToggle('sd-log', d.sd_log_enabled); }
+    }
     /* 远程上报（2026-12-09）：日志上传 + 告警 webhook。字段缺省（旧固件）隐藏。 */
     if (d.log_upload_en !== undefined || d.log_upload_url !== undefined) {
         $('remote-diag-panel').hidden = false;
@@ -1023,6 +1029,7 @@ async function saveNetwork() {
             }
             if (name) payload.device_name = name;
             if (tz) payload.timezone = tz;
+            if (!$('row-ap-fallback').hidden) payload.allow_ap_fallback = $('ap-fallback').classList.contains('active');
             if (!Object.keys(payload).length) return;
             await api('/api/config', {
                 method: 'POST',
@@ -1042,6 +1049,23 @@ async function saveNetwork() {
             toast(window.i18n.t('toast.save_failed', { msg: e.message }), { type: 'error' });
         }
     });
+}
+
+/* ---------- 17d. 存储页行为开关（录像开机启动 / SD 事件日志） ---------- */
+async function saveStorageBehavior() {
+    try {
+        const payload = {};
+        if (!$('row-record-on-boot').hidden) payload.record_on_boot = $('record-on-boot').classList.contains('active');
+        if (!$('row-sd-log').hidden) payload.sd_log_enabled = $('sd-log').classList.contains('active');
+        if (!Object.keys(payload).length) return;
+        await api('/api/config', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        toast(window.i18n.t('toast.saved'), { type: 'success' });
+    } catch (e) {
+        toast(window.i18n.t('toast.save_failed', { msg: e.message }), { type: 'error' });
+    }
 }
 
 /* ---------- 17c. 远程上报（日志上传 + 告警 webhook） ---------- */
@@ -1469,6 +1493,9 @@ const bootSPA = async () => {
     initToggle('ai-face', () => saveAI());
     initToggle('ai-motion', () => saveAI());
     initToggle('ai-qr', () => saveAI());
+    initToggle('ap-fallback');
+    initToggle('record-on-boot', saveStorageBehavior);
+    initToggle('sd-log', saveStorageBehavior);
     initToggle('log-enable', saveRemoteReporting);
     initToggle('webhook-enable', saveRemoteReporting);
     initToggle('onvif-enable', () => saveStreaming());
