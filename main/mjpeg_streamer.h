@@ -18,6 +18,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include <stdint.h>
 
 /**
  * @brief Initialize the MJPEG streamer (creates TCP server + listen task).
@@ -27,6 +28,9 @@
  * @return ESP_OK on success
  */
 esp_err_t mjpeg_streamer_init(void);
+
+/** 诊断快照：当前客户端数 + 累计拒绝数（/metrics 用） */
+void mjpeg_streamer_get_diag(uint32_t *clients, uint32_t *rejects);
 
 /**
  * @brief Return the number of currently connected streaming clients.

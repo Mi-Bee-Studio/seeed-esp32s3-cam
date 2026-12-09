@@ -894,3 +894,45 @@ RTSP TCP 5s 出 10 帧、芯片 **51°C**（比 .129 的 70°C 凉很多）。
 **验证口径**：`GET /api/camera` 四键齐全且非 null；`Image settings: ...
 applied 4/4` 在 boot 与每次 POST 后出现；`ambient probe` 日志；
 RTSP 0 路/1 路 MJPEG 均 3/3；第 2 路 MJPEG 得 503；组合负载零重启零 assert。
+
+## 2026-12-09：远程诊断的分层保留（部署后无 USB 的可观测性）
+
+**背景**：设备最终会拔下 USB 部署到别处，串口/serialtap 都不再可用。
+可观测性必须由固件自己把信息送到网络日志系统（VictoriaLogs 的
+`/insert/jsonline`，或其他接受 NDJSON POST 的收集器；serialtap 是 USB
+采集中间件，部署后不适用）。配置：`POST /api/config`
+`{"log_upload_url":"http://host:9428/insert/jsonline"}` 后再
+`{"log_upload_en":true}`（同一请求里改 URL + 开启会被强制关掉，需两步）。
+
+**三层保留策略**（`main/log_upload.c`）：
+
+| 层 | 存储 | 内容 | 生存期 | 写频 |
+|---|---|---|---|---|
+| Hot | 96KB PSRAM 环 | **全部**日志 | 断电即失，约数小时回绕 | 每行日志 |
+| Warm | NVS `cam_evt`，16 条×160B | **重要事件**：assert/Guru/Backtrace/看门狗、crash_brk、SELF-HEAL、昼夜切换、WiFi 连上/断开、SD 初始化失败、OTA | 跨重启、跨断网 | 有新事件且 ≥60s 一条 |
+| Cold | NVS `cam_brk`，8 条 | 每 5min 的 heap/temp 快照 | 跨重启 | 5min |
+
+**硬件影响（设计红线）**：
+- 日志钩子（`ring_tee_vprintf`）跑在**任意任务上下文**（包括 2KB 栈的
+  定时器任务、panic 路径）：只做分类 + `memcpy`，**绝不写 flash、绝不阻塞**。
+- Warm 落盘只在 health 任务里做：有新事件才写、60s 限频、单条 ≤160B。
+  实测一次事件风暴（断链 + 昼夜两次切换）只落 7 条、一次 commit。
+- NVS 状态日志由 55s 降到 5min（24x7 的磨损与缓存停顿）。
+- 需要丢弃时**只丢 Hot**（钩子拿不到行锁就丢该行）；Warm/Cold 数量有界，
+  不会因日志量增长。
+
+**上传**：
+- 开机报告（带上次重启的 NVS 日志 + 全部未确认 Warm 条目）。
+- 周期上报（10min，失败指数退避到 60min 封顶；WiFi 未连跳过）。
+- 增量游标：Hot 只发上次成功之后的新增（`s_uploaded_total`），Warm 用
+  NVS `eupl` 游标，**HTTP 2xx 之后才前进** → 断网期间不丢、恢复后不重复。
+- 堆门槛：内部堆 ≥12KB 且连续块 ≥5KB 才起上传任务（6KB 栈 + http 缓冲），
+  否则本轮跳过。
+
+**/metrics 同步补齐**（此前 `esp_rtsp_clients` 是硬编码 0）：
+`esp_internal_heap_min_free_bytes`（启动后历史最低，实测曾到 2795B）、
+`esp_internal_heap_largest_block_bytes`、`esp_wifi_disconnect_total`、
+`esp_wifi_retry_total`、`esp_mjpeg_clients/reject_total`、
+`esp_daynight_{samples,switch,probe,probe_bright}_total`、
+`esp_task_stack_hwm_bytes{task=…}`。缓冲改 PSRAM 分配并扩到 16KB
+（原 8KB 内部堆已用 7721B）。

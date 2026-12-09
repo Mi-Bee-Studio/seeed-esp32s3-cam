@@ -47,6 +47,8 @@ typedef struct {
     int           luma;          /* 最近一次采样平均亮度 0-255（-1=尚无） */
     uint32_t      samples;       /* 累计采样数 */
     uint32_t      switches;      /* 累计切换次数（抖动观测用） */
+    uint32_t      probe_total;   /* 环境光探针执行次数（IR 关灯测光） */
+    uint32_t      probe_bright;  /* 探针判亮次数（IR-off 环境光 > 阈值） */
 } day_night_state_t;
 
 /** 启动采样任务（幂等；在 frame_broadcaster 启动后调用） */

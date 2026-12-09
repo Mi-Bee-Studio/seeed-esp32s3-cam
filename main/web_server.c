@@ -66,6 +66,7 @@
 #include "ota_updater.h"
 #include "audio_broadcaster.h"
 #include "mjpeg_streamer.h"
+#include "rtsp_server.h"
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -1809,9 +1810,12 @@ static esp_err_t metrics_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/plain");
     set_cors_headers(req);
 
-    /* Allocate from heap to avoid stack overflow on HTTPD task (default 4KB stack) */
-    const int buf_size = 8192;
-    char *buf = malloc(buf_size);
+    /* 缓冲从 PSRAM 分配（原 8KB 内部堆已用掉 7721B，加诊断指标必截断；
+     * 内部堆只剩 ~23KB，扩容到 16KB 会经常分配失败）。httpd 发送不要求
+     * DMA 内存，PSRAM 完全够用。 */
+    const int buf_size = 16384;
+    char *buf = heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM);
+    if (!buf) buf = malloc(buf_size);
     if (!buf) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
@@ -1920,7 +1924,7 @@ static esp_err_t metrics_handler(httpd_req_t *req)
         "esp_upload_failure_total %d\n"
         "# HELP esp_rtsp_clients Number of connected RTSP clients\n"
         "# TYPE esp_rtsp_clients gauge\n"
-        "esp_rtsp_clients 0\n"
+        "esp_rtsp_clients %d\n"
         "# HELP esp_frames_dropped_total Total frames dropped due to write backlog\n"
         "# TYPE esp_frames_dropped_total counter\n"
         "esp_frames_dropped_total %lu\n",
@@ -1938,7 +1942,75 @@ static esp_err_t metrics_handler(httpd_req_t *req)
         wifi_rssi,
         upload_success,
         upload_failure,
+        rtsp_server_client_count(),
         (unsigned long)frames_dropped);
+
+    /* --- MiBee 诊断指标（2026-12-09）---
+     * 来自多次"偶发问题"排查的教训：只看当前值不够，要历史最低水位和累计
+     * 计数（日志环会被冲掉，计数器不会）。只读快照，全部无副作用。 */
+    {
+        day_night_state_t dn = {0};
+        day_night_get_state(&dn);
+        uint32_t wifi_disc = 0, wifi_retry = 0;
+        wifi_get_diag(&wifi_disc, &wifi_retry);
+        uint32_t mjpeg_clients = 0, mjpeg_rejects = 0;
+        mjpeg_streamer_get_diag(&mjpeg_clients, &mjpeg_rejects);
+        len += snprintf(buf + len, buf_size - len,
+            "# HELP esp_internal_heap_min_free_bytes Internal RAM low watermark since boot\n"
+            "# TYPE esp_internal_heap_min_free_bytes gauge\n"
+            "esp_internal_heap_min_free_bytes %lu\n"
+            "# HELP esp_internal_heap_largest_block_bytes Largest free internal block now\n"
+            "# TYPE esp_internal_heap_largest_block_bytes gauge\n"
+            "esp_internal_heap_largest_block_bytes %lu\n"
+            "# HELP esp_wifi_disconnect_total WiFi disconnect events\n"
+            "# TYPE esp_wifi_disconnect_total counter\n"
+            "esp_wifi_disconnect_total %lu\n"
+            "# HELP esp_wifi_retry_total WiFi reconnect timer firings\n"
+            "# TYPE esp_wifi_retry_total counter\n"
+            "esp_wifi_retry_total %lu\n"
+            "# HELP esp_mjpeg_clients Active MJPEG clients\n"
+            "# TYPE esp_mjpeg_clients gauge\n"
+            "esp_mjpeg_clients %lu\n"
+            "# HELP esp_mjpeg_reject_total MJPEG connections rejected (slots/heap/RTSP reserve)\n"
+            "# TYPE esp_mjpeg_reject_total counter\n"
+            "esp_mjpeg_reject_total %lu\n"
+            "# HELP esp_daynight_samples_total Day/night luma samples\n"
+            "# TYPE esp_daynight_samples_total counter\n"
+            "esp_daynight_samples_total %lu\n"
+            "# HELP esp_daynight_switch_total Day/night effect switches\n"
+            "# TYPE esp_daynight_switch_total counter\n"
+            "esp_daynight_switch_total %lu\n"
+            "# HELP esp_daynight_probe_total Ambient-light probes (IR off)\n"
+            "# TYPE esp_daynight_probe_total counter\n"
+            "esp_daynight_probe_total %lu\n"
+            "# HELP esp_daynight_probe_bright_total Ambient probes judged bright\n"
+            "# TYPE esp_daynight_probe_bright_total counter\n"
+            "esp_daynight_probe_bright_total %lu\n"
+            "# HELP esp_daynight_luma Latest day/night luma sample\n"
+            "# TYPE esp_daynight_luma gauge\n"
+            "esp_daynight_luma %d\n",
+            (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+            (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+            (unsigned long)wifi_disc, (unsigned long)wifi_retry,
+            (unsigned long)mjpeg_clients, (unsigned long)mjpeg_rejects,
+            (unsigned long)dn.samples, (unsigned long)dn.switches,
+            (unsigned long)dn.probe_total, (unsigned long)dn.probe_bright,
+            dn.luma);
+        /* 关键小栈任务栈余量：Tmr Svc 曾因日志钩子溢出（PIT-065） */
+        static const char *const task_names[] = {
+            "Tmr Svc", "sys_evt", "ipc0", "ipc1", "esp_timer",
+        };
+        len += snprintf(buf + len, buf_size - len,
+            "# HELP esp_task_stack_hwm_bytes Task stack high-water mark (bytes free)\n"
+            "# TYPE esp_task_stack_hwm_bytes gauge\n");
+        for (size_t i = 0; i < sizeof(task_names) / sizeof(task_names[0]); i++) {
+            TaskHandle_t h = xTaskGetHandle(task_names[i]);
+            if (!h) continue;
+            len += snprintf(buf + len, buf_size - len,
+                "esp_task_stack_hwm_bytes{task=\"%s\"} %u\n",
+                task_names[i], (unsigned)uxTaskGetStackHighWaterMark(h));
+        }
+    }
 
     /* ======================================================== */
     /*  Section 2: node_exporter compatible metrics             */

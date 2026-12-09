@@ -60,6 +60,13 @@ static const char *TAG = "mjpeg_streamer";
 #define SEND_TIMEOUT_MS    15000  /* was 5s — WiFi stalls of 5-10s are normal */
 
 static int s_client_count = 0;
+static uint32_t s_reject_total = 0;   /* 累计拒绝（容量/堆/RTSP 预留） */
+
+void mjpeg_streamer_get_diag(uint32_t *clients, uint32_t *rejects)
+{
+    if (clients) *clients = (uint32_t)s_client_count;
+    if (rejects) *rejects = s_reject_total;
+}
 
 /* 客户端注册表（LRU 踢除用）：fd + 接入时刻。
  * 2026-09-02 死帧事故：浏览器渲染器停滞时 TCP 依然健康（内核代答 ACK），
@@ -386,6 +393,7 @@ static void mjpeg_listen_task(void *arg)
             xSemaphoreGive(s_mutex);
         }
         if (!slot_ready) {
+            s_reject_total++;
             ESP_LOGW(TAG, "Slot still busy after kick — rejecting with 503");
             const char *reject = "HTTP/1.1 503 Service Unavailable\r\n"
                                  "Content-Length: 25\r\n\r\nMax stream connections\r\n";
@@ -413,6 +421,7 @@ static void mjpeg_listen_task(void *arg)
              * ffmpeg 成功率只有 1/3；1 路 MJPEG 时 3/3 稳定。宁可让第二路
              * 浏览器收到确定的 503，也不要让 NVR 的 RTSP 变成抽奖。 */
             if (rtsp_active && s_client_count >= 1) {
+                s_reject_total++;
                 ESP_LOGW(TAG, "Rejecting stream client: RTSP active, MJPEG cap 1 "
                               "(total %uB block %uB)",
                          (unsigned)free_total, (unsigned)free_block);
@@ -424,6 +433,7 @@ static void mjpeg_listen_task(void *arg)
                 continue;
             }
             if (free_total < kMjpegHeapFloorTotal || free_block < kMjpegHeapFloorBlock) {
+                s_reject_total++;
                 ESP_LOGW(TAG, "Rejecting stream client: internal heap total=%uB block=%uB < %u/%uB",
                          (unsigned)free_total, (unsigned)free_block,
                          (unsigned)kMjpegHeapFloorTotal, (unsigned)kMjpegHeapFloorBlock);
