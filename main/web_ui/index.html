@@ -473,6 +473,34 @@
           </div>
         </div>
 
+        <div class="card" id="remote-diag-panel" hidden>
+          <div class="card-head">
+            <span class="card-icon"><svg class="icon"><use href="#i-globe"/></svg></span>
+            <div><div class="card-title" data-i18n="system.remote_diag">Remote reporting</div>
+            <div class="card-sub" data-i18n="system.remote_diag_hint">Diagnostics survive power loss and network outages</div></div>
+          </div>
+          <div class="field" id="row-log-enable" hidden>
+            <div class="field-label" data-i18n="system.log_upload">Log upload</div>
+            <div class="toggle" id="log-enable" role="switch" aria-checked="false" tabindex="0"></div>
+          </div>
+          <div class="field stack" id="row-log-url" hidden>
+            <div class="field-label" data-i18n="system.log_url">Collector URL</div>
+            <div class="field-note" data-i18n="system.log_url_hint">VictoriaLogs /insert/jsonline or any NDJSON HTTP endpoint</div>
+            <input type="text" id="log-url" placeholder="http://host:9428/insert/jsonline">
+          </div>
+          <div class="field" id="row-webhook-enable" hidden>
+            <div class="field-label" data-i18n="system.webhook">Alert webhook</div>
+            <div class="toggle" id="webhook-enable" role="switch" aria-checked="false" tabindex="0"></div>
+          </div>
+          <div class="field stack" id="row-webhook-url" hidden>
+            <div class="field-label" data-i18n="system.webhook_url">Webhook URL</div>
+            <input type="text" id="webhook-url" placeholder="http://host:port/alert">
+          </div>
+          <button class="btn btn-secondary btn-block" id="btn-log-send" style="margin-top:10px">
+            <svg class="icon"><use href="#i-cast"/></svg><span data-i18n="system.log_send">Send diagnostics now</span>
+          </button>
+        </div>
+
         <div class="card">
           <div style="display:flex;gap:10px">
             <button class="btn btn-secondary" id="btn-reboot" style="flex:1">

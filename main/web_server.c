@@ -535,6 +535,10 @@ static esp_err_t api_config_get_handler(httpd_req_t *req)
     cJSON_AddStringToObject(data, "webdav_base_path", cfg->webdav_base_path);
     cJSON_AddBoolToObject(data, "alert_webhook_enabled", cfg->alert_webhook_enabled);
     cJSON_AddStringToObject(data, "alert_webhook_url", cfg->alert_webhook_url);
+    /* 日志上报（板级扩展 PIT-062）：此前只有 POST 可写、GET 不回显，
+     * SPA 无法显示当前值也无法恢复编辑（2026-12-09 补） */
+    cJSON_AddBoolToObject(data, "log_upload_en", cfg->log_upload_en);
+    cJSON_AddStringToObject(data, "log_upload_url", cfg->log_upload_url);
 
     cJSON_AddBoolToObject(data, "sd_present", storage_is_available());
 
