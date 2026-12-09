@@ -135,7 +135,14 @@ KEY_ASSERT("wm_quality");
 static bool rd_str(nvs_handle_t h, const char *key, char *out, size_t outsz)
 {
     size_t len = outsz;
-    return nvs_get_str(h, key, out, &len) == ESP_OK;
+    esp_err_t err = nvs_get_str(h, key, out, &len);
+    /* 缺键是正常（保持默认）；其它错误（如 ESP_ERR_NVS_CORRUPT_KEY_PART /
+     * INVALID_LENGTH）必须可见，否则配置会静默回默认值（2026-12-09 排查
+     * log_url 重启丢失时正是这种"无声失败"） */
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGW(TAG, "nvs_get_str(%s) failed: %s", key, esp_err_to_name(err));
+    }
+    return err == ESP_OK;
 }
 static bool rd_u8(nvs_handle_t h, const char *key, uint8_t *out)
 {
@@ -430,6 +437,14 @@ static void load_keys_from_nvs(nvs_handle_t h, cam_config_t *cfg)
     rd_u8(h, "xclk_mhz", &cfg->xclk_freq_mhz);
     rd_i8(h, "wifi_roam_rssi", &cfg->wifi_roam_rssi);
     rd_u8(h, "wifi_roam_gap", &cfg->wifi_roam_gap_s);
+    /* 日志上报（板级扩展 PIT-062）。2026-12-09：这两个键此前只写在旧版
+     * 迁移加载器里，逐键加载器没有读取 → 每次重启都静默回默认值（空 URL /
+     * 关闭），表现为"设置成功、重启即丢"。 */
+    rd_str(h, "log_url", cfg->log_upload_url, sizeof(cfg->log_upload_url));
+    {
+        uint8_t log_en = 0;
+        if (rd_u8(h, "log_en", &log_en)) cfg->log_upload_en = log_en != 0;
+    }
     rd_u8(h, "cleanup_low", &cfg->cleanup_low_pct);
     rd_u8(h, "cleanup_high", &cfg->cleanup_high_pct);
     rd_u8(h, "frame_drop_en", (uint8_t *)&cfg->frame_drop_enabled);
