@@ -1673,6 +1673,11 @@ IR 满档时画面 luma 稳定在 ~110——既不低于"暗"阈值 40，也不�
 **修复**：黑白期间周期性**关掉执行器再测**（`probe_ambient`：IR off
 1.2s → 采 luma → >65 切彩色/否则恢复 IR），首次探针在启动后 30s，之后
 每 10min 一次（`DN_PROBE_*`）。副产品：夜里有人开灯也会在 ≤10min 内切彩色。
+**后续（2026-12-11）**：另一个方向的缺陷——IR **灭**（彩色）时暗门槛仍是
+40，luma 落在 [40,65] 死带就停在"彩色 + IR 灭"的暗糊画面（现场 luma=41）。
+IR 灭时没有回授风险，暗门槛直接用亮阈值 65；IR 亮时仍守 40/160 迟滞 +
+环境光探针。
+
 **教训**：任何"用传感器判定、再用执行器改变该传感器读数"的闭环，都必须
 留一个**关掉执行器的探测窗口**，否则迟滞带一旦覆盖执行器的作用范围就是
 永久自锁。同类风险点：AGC/AEC 与补光灯、自动增益与静音检测。
@@ -1796,6 +1801,28 @@ lwIP 缓冲。现在 `GOT_IP` 时 `xTimerStop`，回调见已连接直接返回�
 板实捕 `pthread: Failed to create task!`）。根本修法是 vendor `espp__task`
 并改用 `xTaskCreate`（失败返回 false 而非 abort）。诱因是外部客户端
 （192.168.63.2）每分钟重建 RTSP 会话，每次会话都吃 6KB+ 内部栈。
+
+### PIT-072 espp Task 用 std::thread：内存紧张时 pthread 失败直接 abort（2026-12-11，seeed）
+
+**症状**：RTSP 客户端密集重连期间整机重启，串口
+`E pthread: Failed to create task!` → `abort() was called at PC ...`，
+重启后 `rst_reason=4`（panic）。
+
+**真因**：`espp__task` 在 ESP-IDF 上用 `std::thread`（pthread 封装）创建
+任务。本仓 `-fno-exceptions`，`pthread_create` 失败时 libstdc++ 的
+`__throw_system_error` 走到异常桩 → **abort()**，而不是返回错误。
+PIT-025 的堆预检只能缩小窗口，检查与创建之间其它核（WiFi/lwIP、并发会话）
+仍可能把内存抢走。
+
+**修复**：`espp__task` vendor 到 `components/espp__task`（同 `espp__rtsp` /
+`espp__socket` 套路），ESP 分支改用
+`xTaskCreatePinnedToCoreWithCaps`（尊重 `stack_alloc_caps`，可用 PSRAM 栈），
+失败时 `logger_.error` 并返回 false；`notify_and_join()` 改用退出信号量。
+会话构造失败 → `is_closed()` → 连接被干净关闭，设备不再重启。
+
+**教训**：在关闭 C++ 异常的项目里，任何可能失败的 C++ 标准库调用
+（std::thread / std::make_unique 之外的分配类 / std::stoi）都是
+**隐式 abort**；要么开启异常，要么换成返回错误码的底层 API。
 
 ## 4. 新条目模板
 

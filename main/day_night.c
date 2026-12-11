@@ -257,8 +257,13 @@ static void dn_task(void *arg)
         }
 
         /* 迟滞 + 确认计数：暗向累计 -N、亮向累计 +N 才切换（IR 激活时亮阈值抬档防回授） */
-        const int bright_thr = flash_led_is_on() ? DN_IR_BRIGHT_LUMA : DN_BRIGHT_LUMA;
-        if (luma < DN_DARK_LUMA) {
+        const bool ir_on = flash_led_is_on();
+        /* IR 灭（彩色）时没有回授风险，暗门槛直接用亮阈值：否则 luma 落在
+         * [40,65] 死带会停在"彩色 + IR 灭"的又暗又糊画面（2026-12-11 现场：
+         * luma=41 保持彩色）。IR 亮时仍守 40/160 迟滞，由环境光探针判白天。 */
+        const int dark_thr = ir_on ? DN_DARK_LUMA : DN_BRIGHT_LUMA;
+        const int bright_thr = ir_on ? DN_IR_BRIGHT_LUMA : DN_BRIGHT_LUMA;
+        if (luma < dark_thr) {
             s_dn.confirm_cnt = (s_dn.confirm_cnt > 0) ? -1 : s_dn.confirm_cnt - 1;
         } else if (luma > bright_thr) {
             s_dn.confirm_cnt = (s_dn.confirm_cnt < 0) ? 1 : s_dn.confirm_cnt + 1;

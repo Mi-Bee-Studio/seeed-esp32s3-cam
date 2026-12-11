@@ -1,0 +1,20 @@
+dependencies:
+  espp/base_component: '>=1.0'
+  idf:
+    version: '>=5.0'
+description: C++ component representing a task which can be started / stopped / resumed.
+documentation: https://esp-cpp.github.io/espp/core/task.html
+license: MIT
+maintainers:
+- William Emfinger <waemfinger@gmail.com>
+repository: git://github.com/esp-cpp/espp.git
+repository_info:
+  commit_sha: 57d2e5a5b629486285785d77635abe5101f6b4f8
+  path: components/task
+tags:
+- cpp
+- Component
+- Task
+- Thread
+url: https://github.com/esp-cpp/espp/tree/main/components/task
+version: 1.5.1

@@ -957,3 +957,17 @@ WiFi 重连定时器"连上即停"（此前已连接状态下每 60s 仍 `esp_wi
 - 遗留：RTSP 会话 churn（外部客户端每分钟重建）是堆抖动主源；
   `espp__task` 的 `std::thread` 失败会 abort（建议后续 vendor 改
   `xTaskCreate`）。
+
+## 2026-12-11（续）：espp Task 改 xTaskCreate + 日夜死带补漏
+
+1. **espp__task vendor 并改写 ESP 分支**（PIT-072）：`std::thread` 在
+   `-fno-exceptions` 下创建失败即 abort（12-11 asus 板实捕）。改用
+   `xTaskCreatePinnedToCoreWithCaps`（失败返回 false）+ 退出信号量 join。
+   `main/idf_component.yml` 不需要改（`components/` 本地副本自动优先于
+   managed 组件，实测 build.ninja 引用了本地路径）。
+2. **日夜死带补漏**（PIT-066 后续）：IR 灭时暗门槛 40 → 65（无回授风险），
+   避免 [40,65] 死带里停在"彩色 + IR 灭"。实测 luma=41 的暗房间 20s 内
+   切 BW+IR（luma 108），探针 `fresh=1 luma=18` 正确判暗并恢复 IR。
+3. RTSP 实测：重启后连续 2 次会话成功，第 3 次因内部堆（min 2267B）被门槛
+   拒绝——这是既有的内部 DRAM 预算边界（PIT-068），非本次回归；任务创建
+   路径无 abort、无 pthread 错误。
