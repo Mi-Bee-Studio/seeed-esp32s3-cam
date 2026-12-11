@@ -971,3 +971,23 @@ WiFi 重连定时器"连上即停"（此前已连接状态下每 60s 仍 `esp_wi
 3. RTSP 实测：重启后连续 2 次会话成功，第 3 次因内部堆（min 2267B）被门槛
    拒绝——这是既有的内部 DRAM 预算边界（PIT-068），非本次回归；任务创建
    路径无 abort、无 pthread 错误。
+
+## 2026-12-11（晚）：全任务栈审计 + 内部 DRAM 回收
+
+**做法**：`AT+STKHWM` 扩展为全任务快照（`uxTaskGetSystemState`，需
+`CONFIG_FREERTOS_USE_TRACE_FACILITY=y`，已落 defaults），在空闲与
+MJPEG+RTSP+全 API 负载下各测一次，按"最坏观测值 + 余量"裁剪：
+
+| 任务 | 原栈 | 负载下余量 | 新栈 |
+|---|---|---|---|
+| recorder | 10240 | 8652B | **8192** |
+| httpd | 16384 | 8560B | **12288** |
+
+结果：内部堆空闲基线 ~23.5KB → **41KB**（重启后实测），全部 11 个 API
+端点 200，裁剪后负载余量 recorder 6.6KB / httpd 4.5KB。其余任务
+（wifi/tcpip/mjpeg_cli/Tmr Svc/esp_timer…）余量已合理，未动；
+sd_writer（余 7.4KB）无 SD 卡无法验证写盘路径，保守保留。
+
+**RTSP 组合压力**：1 路 MJPEG + RTSP 3 次尝试 2 次成功（修前最差 1/3）。
+残余失败仍是发送背压（两路并发发送 + 空口拥塞时 5s 截止被击穿），
+属已知边界。

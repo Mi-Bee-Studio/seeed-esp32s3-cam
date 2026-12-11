@@ -176,7 +176,10 @@ static int probe_ambient(void)
     s_dn.probe_total++;
     ESP_LOGI(TAG, "ambient probe (IR off): luma=%d thr=%d fresh=%d", luma,
              DN_BRIGHT_LUMA, fresh);
-    if (luma > DN_BRIGHT_LUMA) {
+    /* 没等到 IR-off 新帧 = 读数是 IR 照亮时的旧帧，不可信：只有极高亮度
+     * （>150，真日光过曝级别）才敢判亮，否则维持黑白并恢复 IR。
+     * 2026-12-11 17:36 实测 fresh=0 + luma=105 误切彩色一次。 */
+    if (fresh ? (luma > DN_BRIGHT_LUMA) : (luma > 150)) {
         s_dn.probe_bright++;
         return luma;                                  /* 调用方切彩色，IR 保持灭 */
     }

@@ -2590,7 +2590,10 @@ esp_err_t web_server_start(uint16_t port)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 40;   /* 27 static + /ws + 3 ONVIF（v1.5 events_service）, margin for growth */
-    config.stack_size = 16384;   /* 16KB: download handler has ~6KB locals + nested calls */
+    /* 2026-12-11 实测：MJPEG+RTSP+全 API 负载下栈余量 8560B（16KB 用 7.8KB）；
+     * download handler 本地缓冲实测 ~1KB（query256+name128+sha288）。12KB
+     * 留 4KB 余量。内部 DRAM 是本板最稀缺资源。 */
+    config.stack_size = 12288;
     config.uri_match_fn = httpd_uri_match_wildcard;
     /* 2026-09-02 EMFILE 事故：httpd 独占 11 会挤占 :81/:554/上传器。
      * 收缩到 8 给系统其他 socket 使用者留余量（LWIP_MAX_SOCKETS=24）。 */

@@ -845,14 +845,23 @@ static esp_err_t ext_wifidrop_handler(const char *cmd)
 static esp_err_t ext_stkhwm_handler(const char *cmd)
 {
     (void)cmd;
-    static const char *names[] = { "Tmr Svc", "sys_evt", "ipc1", "esp_timer" };
+    /* 全任务快照：栈高水位（字节，越小越危险）+ 优先级。用于在真实负载下
+     * 找到可裁剪的大栈任务（内部 DRAM 是本板最稀缺的资源）。 */
+    UBaseType_t n = uxTaskGetNumberOfTasks();
+    TaskStatus_t *arr = (TaskStatus_t *)malloc(n * sizeof(TaskStatus_t) + 64);
+    if (!arr) {
+        at_port_write("+ERROR: no mem\r\n");
+        return ESP_FAIL;
+    }
+    n = uxTaskGetSystemState(arr, n, NULL);
     char line[96];
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        TaskHandle_t h = xTaskGetHandle(names[i]);
-        UBaseType_t hw = h ? uxTaskGetStackHighWaterMark(h) : 0;
-        snprintf(line, sizeof(line), "+STKHWM: %s %u\r\n", names[i], (unsigned)hw);
+    for (UBaseType_t i = 0; i < n; i++) {
+        snprintf(line, sizeof(line), "+STKHWM: %-16s prio=%2u hwm=%u\r\n",
+                 arr[i].pcTaskName, (unsigned)arr[i].uxCurrentPriority,
+                 (unsigned)arr[i].usStackHighWaterMark);
         at_port_write(line);
     }
+    free(arr);
     at_port_write("OK\r\n");
     return ESP_OK;
 }

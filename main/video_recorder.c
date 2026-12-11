@@ -1401,7 +1401,8 @@ if (config_get()->timelapse_enabled && config_get()->timelapse_mode == 1) {
     BaseType_t ret = xTaskCreatePinnedToCore(
         recording_task,
         "recorder",
-        10240,   /* increased for motion detection JPEG decode */
+        8192,    /* 2026-12-11 全任务栈实测：负载下余量 8652B（用 ~1.6KB），
+                  * 原 10240 过度预留。运动检测解码已在自己的 8KB 任务里。 */
         NULL,
         3,          /* priority 3 — below audio_capture (5) to prevent audio dropouts during SD writes */
         &s_task_handle,
