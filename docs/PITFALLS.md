@@ -1763,6 +1763,40 @@ IR 满档时画面 luma 稳定在 ~110——既不低于"暗"阈值 40，也不�
 ③同一个配置有两套读写路径（迁移/常规）时，改键必须两边都过一遍；
 ④先怀疑代码再怀疑分区，重建 NVS 前先确认读路径真的读了这个键。
 
+### PIT-071 采集"代"重叠：old writer 读全局队列 → xQueueReceive(NULL)（2026-12-11，seeed）
+
+**症状**：11:09 RTSP 客户端异常断开后整机重启：
+`assert failed: xQueueReceive queue.c:1531 (( pxQueue ))`，backtrace
+`sd_writer_task video_recorder.c:840`。
+
+**链条**：
+1. RTSP 会话断开 → `recorder_preview_release` 先把状态置 IDLE，**在锁外**
+   调 `recorder_full_stop`（等待退出位，最长 10s）。
+2. 此刻 MJPEG 新客户端接入 → `recorder_preview_acquire` 看到 IDLE →
+   `spawn_capture_tasks_locked`：创建新队列、新 recorder 任务，并**覆盖
+   全局 `s_write_q`**；清除退出位。
+3. 老一代 `sd_writer_task` 还活着（它每次循环都读全局 `s_write_q`），
+   被新队列/新状态牵着走。
+4. writer ��建失败（内部堆不足）的失败路径 `vQueueDelete(s_write_q)` +
+   `s_write_q=NULL` → 老 writer 的 drain 循环 `xQueueReceive(NULL)` 断言。
+
+**修复（PIT-064 的同类窗口，本次是"代与代之间"）**：
+- 新增 `s_life_mtx`：`recorder_start/stop`、`preview_acquire/release`
+  全部串行化，`full_stop` 在锁内完成（此前锁外执行是根因）。
+- `spawn_capture_tasks_locked` 改为**先建队列+writer、后建 recorder**：
+  writer 失败时不会留下半启动的 recorder。
+- writer drain 循环加 `s_write_q &&` 防御，绝不 `xQueueReceive(NULL)`。
+
+**顺带修复**：WiFi 重连定时器连上后从不停表且回调自我续期，导致已连接
+状态下每 60s 一次 `esp_wifi_connect()`（日志 `Retry 551`），持续搅动
+lwIP 缓冲。现在 `GOT_IP` 时 `xTimerStop`，回调见已连接直接返回。
+
+**遗留（同类，未修）**：RTSP 会话在内部堆紧张时 `std::thread` 创建失败，
+本仓关闭了 C++ 异常 → `abort()`（PIT-025 的残余竞态；12-11 09:10 在 asus
+板实捕 `pthread: Failed to create task!`）。根本修法是 vendor `espp__task`
+并改用 `xTaskCreate`（失败返回 false 而非 abort）。诱因是外部客户端
+（192.168.63.2）每分钟重建 RTSP 会话，每次会话都吃 6KB+ 内部栈。
+
 ## 4. 新条目模板
 
 ```markdown

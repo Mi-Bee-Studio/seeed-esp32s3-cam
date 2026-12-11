@@ -936,3 +936,24 @@ RTSP 0 路/1 路 MJPEG 均 3/3；第 2 路 MJPEG 得 503；组合负载零重启
 `esp_daynight_{samples,switch,probe,probe_bright}_total`、
 `esp_task_stack_hwm_bytes{task=…}`。缓冲改 PSRAM 分配并扩到 16KB
 （原 8KB 内部堆已用 7721B）。
+
+## 2026-12-11：三天运行复盘（12-09 ~ 12-11）
+
+| 日期 | .129 (OV5640) | .174 (OV3660) |
+|---|---|---|
+| 12-09 | 调试日（多次刷写）；两次 abort 均在调试窗口内 | OTA 6 次（我方操作） |
+| 12-10 | **全天 0 重启 0 assert** | **全天 0 重启 0 assert** |
+| 12-11 | 1 次 assert（采集代重叠，PIT-071，已修） | 1 次 abort（RTSP pthread 创建失败，PIT-025 残余） |
+
+**已修（v0.4.0-72-g844d426）**：PIT-071 采集代生命周期串行化 +
+WiFi 重连定时器"连上即停"（此前已连接状态下每 60s 仍 `esp_wifi_connect()`，
+数天累计 `Retry 551`，持续搅动 lwIP 缓冲与内部堆）。
+
+**优化结论**：
+- 稳定性：02:00 路由器重启连续 3 天不再触发崩溃（12-08 起）；12-10 全天零事件。
+- 内部堆：空闲基线 ~23.5KB，历史最低 2.8-4.7KB 出现在启动瞬态；
+  `esp_internal_heap_min_free_bytes` 可在 /metrics 跟踪。
+- 温度：.129 52-68°C（随推流负载），.174 55-60°C。
+- 遗留：RTSP 会话 churn（外部客户端每分钟重建）是堆抖动主源；
+  `espp__task` 的 `std::thread` 失败会 abort（建议后续 vendor 改
+  `xTaskCreate`）。
