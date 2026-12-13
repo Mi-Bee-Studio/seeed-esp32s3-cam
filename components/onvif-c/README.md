@@ -223,7 +223,7 @@ camera boards against the MiBee NVR. Client counterpart (Go):
 
 ## Documentation
 
-Topic guides live in the docs hub: <https://www.mlsbs.top/docs/mibeelibs>
+Topic guides live in the docs hub: <https://www.mickeybee.cn/docs/mibeelibs>
 (`docs/` here is a redirect only).
 
 ## License
