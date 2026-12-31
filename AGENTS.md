@@ -692,9 +692,9 @@ RTSP 客户端）连续 **3h54m 零崩溃**，且是在 **80.5-82.5°C 历史最
 ## 2026-12-04：稳定性排查——调度器 assert / 离网 / RTSP 兼容（已烧录验证）
 
 **现场**：设备从 LAN 消失；串口显示 crash_breaker SAFE（panic_cnt=3），配置
-SSID=MickeyBeeGT，而现网已改名 MickeyBeeGT3000（-63dBm ch13；MickeyBeeGT 仍
+SSID=SSID-A，而现网已改名 SSID-B（-63dBm ch13；SSID-A 仍
 -29dBm ch6）。`allow_ap_fallback=false` → STA 失败即无入口。用 serialtap NVS
-离线清 limp 恢复；WiFi 回强信号 MickeyBeeGT。
+离线清 limp 恢复；WiFi 回强信号 SSID-A。
 
 **根因与修复**：
 1. **录制任务退出竞态（真凶，实捕 assert）**：recording_task / sd_writer_task
@@ -731,7 +731,7 @@ SSID=MickeyBeeGT，而现网已改名 MickeyBeeGT3000（-63dBm ch13；MickeyBeeG
 
 **遗留**：espp TcpSocket 无 SO_SNDTIMEO，零窗口客户端仍可能阻塞 RTSP 发布
 线程（新连接 SETUP 已不被全局锁拖死）；3 路 MJPEG 与 RTSP 不可兼得（内部
-DRAM 预算）；MickeyBeeGT3000 弱信号（-63dBm）会掉线，优先 MickeyBeeGT
+DRAM 预算）；SSID-B 弱信号（-63dBm）会掉线，优先 SSID-A
 （-29dBm）。
 
 ## 2026-12-07：每日 02:00 三连崩 = 日志钩子栈溢出（PIT-065，已烧录验证）
@@ -790,7 +790,7 @@ crash_breaker、TCP 窗口还是 6080。自 12-02 起连续 5 天连不上 WiFi
 
 **已做**：停采集 → esptool 备份 → 全量刷 `v0.4.0-62-gad3b264`
 （bootloader/分区表/app×2/ota_data/spiffs，**不动 NVS**）→ 恢复采集。
-`AT+WIFI=MickeyBeeGT,<从 .129 NVS 取的同一份凭据>` 已落 `mibee_cfg`。
+`AT+WIFI=SSID-A,<从 .129 NVS 取的同一份凭据>` 已落 `mibee_cfg`。
 注意：**`AT+WIFI?` 报的是"当前已连接"的 SSID**（见 `at_port_wifi_info`），
 离线时显示 `ssid:(unset)` 属正常，不代表配置没存进去。
 
@@ -800,9 +800,9 @@ crash_breaker、TCP 窗口还是 6080。自 12-02 起连续 5 天连不上 WiFi
 
 | SSID | asus | 本板 | 差 |
 |---|---|---|---|
-| MickeyBeeGT | -49 | -76 | 27 dB |
-| MickeyBeeGT3000 | -48 | -81 | 33 dB |
-| env-station | -69 | -82 | 13 dB |
+| SSID-A | -49 | -76 | 27 dB |
+| SSID-B | -48 | -81 | 33 dB |
+| SSID-C | -69 | -82 | 13 dB |
 
 强信号统一低 24–33 dB、弱信号被 -83 底噪截平。
 
@@ -819,8 +819,8 @@ SSID=`MiBee Cam-8219`）。20–30cm 外的 asus 网卡扫到 **24 个 BSS**（�
 损坏（板子摔过、进过水、ESD）。
 
 **结案（2026-12-09）**：owner 接上外接天线后**立即恢复**：
-`MickeyBeeGT -76dBm → -37dBm`（**+39dB**），可见 AP 从 5 个 → 18 个，
-设备连上并以 `192.168.63.174` 在线。证实是天线通路（座子开关/悬空）问题，
+`SSID-A -76dBm → -37dBm`（**+39dB**），可见 AP 从 5 个 → 18 个，
+设备连上并以 `<内网IP>` 在线。证实是天线通路（座子开关/悬空）问题，
 不是芯片 RF 前端损坏。随后用 Web OTA 把它从 `v0.4.0-62` 升到
 `v0.4.0-66-g031d435`（带上 12-08 的画质/RTSP 修复），并配 HD / q11 /
 锐度 1 / 自动夜视 / IR 100：实测 MJPEG **8.9fps @ 1280x720**、

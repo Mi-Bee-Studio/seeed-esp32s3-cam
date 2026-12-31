@@ -1800,7 +1800,7 @@ lwIP 缓冲。现在 `GOT_IP` 时 `xTimerStop`，回调见已连接直接返回�
 本仓关闭了 C++ 异常 → `abort()`（PIT-025 的残余竞态；12-11 09:10 在 asus
 板实捕 `pthread: Failed to create task!`）。根本修法是 vendor `espp__task`
 并改用 `xTaskCreate`（失败返回 false 而非 abort）。诱因是外部客户端
-（192.168.63.2）每分钟重建 RTSP 会话，每次会话都吃 6KB+ 内部栈。
+（`<客户端IP>`）每分钟重建 RTSP 会话，每次会话都吃 6KB+ 内部栈。
 
 ### PIT-072 espp Task 用 std::thread：内存紧张时 pthread 失败直接 abort（2026-12-11，seeed）
 
