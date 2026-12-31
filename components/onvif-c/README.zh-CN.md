@@ -191,7 +191,7 @@ v0.1.0 —— 首个发版；API 接缝稳定；在 [Mi-Bee Studio](https://gith
 
 ## 文档
 
-主题手册在文档站：<https://www.mlsbs.top/docs/mibeelibs>（仓内 `docs/`
+主题手册在文档站：<https://www.mickeybee.cn/docs/mibeelibs>（仓内 `docs/`
 仅为重定向）。
 
 ## 许可
