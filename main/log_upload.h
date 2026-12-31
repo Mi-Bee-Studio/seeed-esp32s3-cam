@@ -51,6 +51,12 @@ void log_upload_journal_tick(float chip_temp);
 /** 开机诊断报告（STA 就绪后调用一次；异步任务，立即返回） */
 void log_upload_boot_report(void);
 
+/** 周期上报节拍（health_monitor 每 60s 调一次；内部按 10min/退避计时） */
+void log_upload_periodic_tick(void);
+
+/** Warm 重要事件落盘节拍（health 任务每 60s；内部限频 60s） */
+void log_upload_warm_tick(void);
+
 /** 断路器状态迁移事件上报（异步任务；event 如 "limp_arm"/"lan_try"/"restore"） */
 void log_upload_notify_event(const char *event);
 

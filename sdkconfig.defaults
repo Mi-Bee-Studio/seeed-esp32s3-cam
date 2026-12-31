@@ -76,6 +76,12 @@ CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=y
 CONFIG_LWIP_MAX_SOCKETS=24
 CONFIG_LWIP_SO_REUSE=y
 CONFIG_LWIP_SO_REUSE_RXTOALL=y
+# 推流吞吐（2026-09-03 PIT-016）：16KB 窗口 × 250ms RTT 把单客户端钳在
+# ~64KB/s（<1fps@55KB JPEG）；49KB/32KB 实测 ~4fps/79KB/s。
+# 此前只改生成 sdkconfig（gitignored），CI/clean build 会静默退回 5760 →
+# 2026-12-04 复现。必须落在 defaults 里（CI 与本地同一事实源）。
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=49152
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
 
 # Logging
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
@@ -84,9 +90,17 @@ CONFIG_LOG_COLORS=y
 
 # FreeRTOS
 CONFIG_FREERTOS_HZ=1000
+# AT+STKHWM /metrics 需要全任务快照（uxTaskGetSystemState）；约 1-2KB 代码
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 CONFIG_FREERTOS_MAX_TASK_NAME_LEN=16
 CONFIG_FREERTOS_DEFAULT_TASK_STACK_SIZE=4096
 CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
+# FreeRTOS 软件定时器任务（"Tmr Svc"）默认 2048B。wifi_manager 的重连定时器
+# 回调要打一行 ESP_LOGI（esp_log→newlib vfprintf→VFS 共 ~780B），实测余量仅
+# 476B。日志钩子/格式串再加长就会静默打穿栈、踩坏就绪链表（2026-12-05/06/07
+# 每日 02:00 AP 重启后 prvSelectHighestPriorityTaskSMP assert 三连的根因）。
+# 加 1KB 余量：这条路径失败一次 = 相机进 SAFE 90 分钟，代价完全值得。
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3072
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 
 # Partition table

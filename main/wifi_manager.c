@@ -59,6 +59,15 @@ static bool s_stopping_sta = false;
 #define WIFI_RETRY_MAX_MS   60000
 static TimerHandle_t s_reconnect_timer = NULL;
 static uint32_t s_retry_interval_ms = WIFI_RETRY_MIN_MS;
+/* 累计计数（不随连接成功清零）：偶发掉线的指纹，/metrics 暴露 */
+static uint32_t s_disconnect_total = 0;
+static uint32_t s_retry_total = 0;
+
+void wifi_get_diag(uint32_t *disconnect_total, uint32_t *retry_total)
+{
+    if (disconnect_total) *disconnect_total = s_disconnect_total;
+    if (retry_total)      *retry_total      = s_retry_total;
+}
 
 /* Forward declarations */
 static void get_ap_ssid(char *buf, size_t len);
@@ -82,8 +91,13 @@ static void fill_sta_config(wifi_config_t *cfg, const char *ssid, const char *pa
 /** @brief WiFi 重连定时器回调函数，实现主备 WiFi 自动切换 */
 static void reconnect_timer_cb(TimerHandle_t timer)
 {
+    /* 已连接：什么都不做、也不再续期（断线事件会重新启动它） */
+    if (s_state == WIFI_STATE_STA_CONNECTED) {
+        return;
+    }
     s_retry_count++;
     s_network_failures++;
+    s_retry_total++;
     
     ESP_LOGI(TAG, "Retry %d (network failures: %d, interval %lu ms)",
              s_retry_count, s_network_failures, (unsigned long)s_retry_interval_ms);
@@ -194,6 +208,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
     if (base == WIFI_EVENT) {
         switch (id) {
         case WIFI_EVENT_STA_DISCONNECTED: {
+            s_disconnect_total++;
             s_state = WIFI_STATE_STA_DISCONNECTED;
             xEventGroupClearBits(s_event_group, CONNECTED_BIT);
             ws_broadcast("wifi_state_changed", "{\"state\":\"disconnected\"}");
@@ -224,6 +239,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
             s_retry_count = 0;
             s_network_failures = 0;
             s_retry_interval_ms = WIFI_RETRY_MIN_MS;
+            /* 连上就停重连定时器（2026-12-11）：one-shot 定时器一旦被
+             * xTimerReset 启动，回调里又会自我续期并 esp_wifi_connect()，
+             * 于是已连接状态下每 60s 折腾一次 WiFi（日志 Retry 551 即
+             * 数天累积），持续搅动 lwIP 缓冲与内部堆。 */
+            if (s_reconnect_timer) {
+                xTimerStop(s_reconnect_timer, 0);
+            }
             xEventGroupSetBits(s_event_group, CONNECTED_BIT);
             ws_broadcast("wifi_state_changed", "{\"state\":\"connected\"}");
             

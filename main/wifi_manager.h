@@ -47,6 +47,9 @@ typedef enum {
 esp_err_t wifi_init(void);          // Decides AP/STA based on config
 /** @brief 获取当前 WiFi 连接状态 */
 wifi_state_t wifi_get_state(void);
+
+/** 累计诊断计数（不断开时也累加，不随重连清零；/metrics 用） */
+void wifi_get_diag(uint32_t *disconnect_total, uint32_t *retry_total);
 /** @brief 获取当前 IP 地址字符串（静态缓冲区） */
 char *wifi_get_ip_str(void);        // Returns current IP string (static buffer)
 /** @brief 启动 WiFi AP 热点模式 */

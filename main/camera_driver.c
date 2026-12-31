@@ -51,6 +51,8 @@ static const char *TAG = "camera_driver";
 static camera_sensor_t s_sensor      = CAMERA_SENSOR_UNKNOWN;
 static camera_res_t    s_current_res = CAMERA_RES_SVGA;
 static bool            s_initialized = false;
+/* 当前是否处于黑白（OV5640 的 CMX 色度行被清零）——饱和度写入必须避让 */
+static bool            s_grayscale  = false;
 static const char     *s_cap_source  = "board";   /* 最近一次 effective 计算的钳制层 */
 
 /* Timeout for camera capture — prevents indefinite block in esp_camera_fb_get()
@@ -254,6 +256,9 @@ esp_err_t camera_init(camera_res_t res, uint8_t fps, uint8_t quality)
     }
 
     s_initialized = true;
+
+    /* 画质旋钮（NVS）落 ISP */
+    camera_apply_image_settings();
 
     /* Apply initial flip/mirror settings */
     camera_set_flip(false, false);
@@ -505,6 +510,45 @@ const char *camera_res_to_str(camera_res_t res)
  *         ESP_ERR_NOT_SUPPORTED 传感器不支持 grayscale 特效（运行时探测，
  *         换传感器自动适配——day_night 自动模式据此降级保持彩色）
  */
+/* 把 NVS 里的画质旋钮真正写进 ISP（2026-12-08）。
+ * 此前 cam_brightness/contrast/saturation/sharpness 只有存储 + API + SPA
+ * 滑杆，从未落到传感器——"滑杆是摆设"。范围 -2..+2（契约 v2.4）。
+ * 黑白模式下跳过饱和度：OV5640 的黑白实现就是清零 CMX 色度行
+ * （0x5385-0x5388，见 camera_set_day_night），此时写饱和度会破坏黑白。 */
+esp_err_t camera_apply_image_settings(void)
+{
+    sensor_t *sensor = esp_camera_sensor_get();
+    if (!sensor) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const cam_config_t *cfg = config_get();
+    struct {
+        const char *name;
+        int         val;
+        int       (*fn)(sensor_t *, int);
+    } items[] = {
+        { "brightness", cfg->cam_brightness, sensor->set_brightness },
+        { "contrast",   cfg->cam_contrast,   sensor->set_contrast },
+        { "saturation", cfg->cam_saturation, sensor->set_saturation },
+        { "sharpness",  cfg->cam_sharpness,  sensor->set_sharpness },
+    };
+    int ok = 0, tried = 0;
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        if (!items[i].fn) continue;
+        if (s_grayscale && strcmp(items[i].name, "saturation") == 0) continue;
+        tried++;
+        if (items[i].fn(sensor, items[i].val) == 0) {
+            ok++;
+        } else {
+            ESP_LOGW(TAG, "sensor set_%s(%d) failed", items[i].name, items[i].val);
+        }
+    }
+    ESP_LOGI(TAG, "Image settings: b=%d c=%d s=%d sh=%d applied %d/%d%s",
+             cfg->cam_brightness, cfg->cam_contrast, cfg->cam_saturation,
+             cfg->cam_sharpness, ok, tried, s_grayscale ? " (BW: sat skipped)" : "");
+    return ok == tried ? ESP_OK : ESP_FAIL;
+}
+
 esp_err_t camera_set_day_night(uint8_t mode)
 {
     if (!s_initialized) {
@@ -513,6 +557,12 @@ esp_err_t camera_set_day_night(uint8_t mode)
     sensor_t *sensor = esp_camera_sensor_get();
     if (!sensor) {
         return ESP_FAIL;
+    }
+    /* mode=2(自动)：特效由 day_night.c 引擎独占，这里绝不能碰传感器——
+     * 旧行为在每次 POST /api/camera 时都走到下面的"恢复彩色"分支，
+     * 夜间改任何相机参数都会把画面闪成彩色最多 10s（2026-12-08 实锤）。 */
+    if (mode == 2) {
+        return ESP_OK;
     }
     /* mode 0=color, 1=B/W(grayscale), 2=auto(由 day_night.c 驱动)。
      * 黑白落地路线按传感器分派（2026-09-10 实测定案）：
@@ -523,6 +573,7 @@ esp_err_t camera_set_day_night(uint8_t mode)
      *   （本板无其他饱和度写入者）。
      * - 其它传感器：沿用 set_special_effect(2)（OV2640 族该路径历来有效），
      *   失败即 ESP_ERR_NOT_SUPPORTED 由上层降级。 */
+    s_grayscale = (mode == 1);
     if (mode == 1) {
         if (sensor->id.PID == OV5640_PID) {
             if (!sensor->set_reg) {
@@ -542,9 +593,8 @@ esp_err_t camera_set_day_night(uint8_t mode)
             }
         }
     } else {
-        if (sensor->set_saturation) {
-            sensor->set_saturation(sensor, 0);   /* 恢复中性 CMX */
-        }
+        /* 恢复彩色：按用户饱和度重建 CMX（相机页滑杆），而不是硬写 0 */
+        camera_apply_image_settings();
         if (sensor->set_special_effect) {
             sensor->set_special_effect(sensor, 0);  /* 清可能的特效残留 */
         }

@@ -46,6 +46,17 @@ static const char *TAG = "day_night";
 #define DN_IR_BRIGHT_LUMA    160
 #define DN_CONFIRM_SAMPLES   2
 
+/* 环境光探针（2026-12-08）：黑白 + IR 点亮时画面 luma 恒在 ~110，永远落在
+ * [DARK 40, IR_BRIGHT 160] 死带里——白天也无从判亮，实测 2026-12-07 16:02
+ * 切黑白后锁死 21 小时（整夜 + 整个白天），IR 灯一直亮。修法：黑白期间每
+ * DN_PROBE_PERIOD_S 关 IR 1.2s 采一次"纯环境光"，越过亮阈值就切彩色；
+ * 否则恢复 IR。首次探针在启动后 DN_PROBE_FIRST_S 内完成（重启即自纠）。 */
+#define DN_PROBE_FIRST_S     30
+#define DN_PROBE_PERIOD_S    600
+#define DN_PROBE_SETTLE_MAX_MS 8000   /* 等 10 个 IR-off 新帧的上限（2fps 时 5s） */
+/* hold 日志降频：每 10s 一条 → 每 60s 一条（日志环 96KB 原本约 6h 被冲掉） */
+#define DN_HOLD_LOG_EVERY    6
+
 /* 1/8 解码输出缓冲上限：UXGA(1600x1200)/8 = 200x150x3 = 90KB */
 #define DN_RGB_MAX_BYTES     (96u * 1024u)
 
@@ -59,6 +70,9 @@ static struct {
     uint32_t      samples;
     uint32_t      switches;
     int           confirm_cnt;     /* 同向确认计数（负=暗向，正=亮向） */
+    TickType_t    probe_due;       /* 下一次环境光探针的刻度（0=未排期） */
+    uint32_t      probe_total;     /* 探针执行次数 */
+    uint32_t      probe_bright;    /* 探针判亮次数 */
     /* 解码工作区（PSRAM，惰性分配） */
     uint8_t      *rgb;
     size_t        rgb_cap;
@@ -127,6 +141,52 @@ static int sample_luma(void)
     return (int)(acc >> 8) / (n > 0 ? n : 1);
 }
 
+/* 等到广播器至少前进 count 个新帧（seq 单调）。超时返回 false。
+ * 用途：探针必须在 **IR 关掉之后拍的新帧** 上测光。 */
+static bool wait_frames_after(uint32_t from_seq, uint32_t count, int timeout_ms)
+{
+    for (int waited = 0; waited < timeout_ms; waited += 50) {
+        frame_msg_t msg = {0};
+        if (fbroadcast_get_latest(&msg) && msg.fb) {
+            uint32_t seq = msg.fb->seq;
+            fbroadcast_release(&msg);
+            if (seq >= from_seq + count) return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return false;
+}
+
+/* 关 IR 采一次纯环境光；返回 luma（<0 采样失败）。采样失败也会恢复 IR。
+ * 2026-12-09 修复：旧实现固定睡 1.2s 后取"最新帧"——但那仍是 IR 亮着时
+ * 拍的缓存帧（探针 luma 恒 ≈ IR 开灯亮度 110-125），于是夜里每 10min 就
+ * 在 彩色→黑白 之间来回振荡（23:44 probe=111 → 20s 后 luma=4 回黑白）。
+ * 现在先记下 seq，关 IR 后等 10 个新帧（AEC 在 IR-off 画面收敛）再测。 */
+static int probe_ambient(void)
+{
+    uint32_t seq0 = 0;
+    frame_msg_t msg = {0};
+    if (fbroadcast_get_latest(&msg) && msg.fb) {
+        seq0 = msg.fb->seq;
+        fbroadcast_release(&msg);
+    }
+    flash_led_set_brightness(0);
+    bool fresh = wait_frames_after(seq0, 10, DN_PROBE_SETTLE_MAX_MS);
+    int luma = sample_luma();
+    s_dn.probe_total++;
+    ESP_LOGI(TAG, "ambient probe (IR off): luma=%d thr=%d fresh=%d", luma,
+             DN_BRIGHT_LUMA, fresh);
+    /* 没等到 IR-off 新帧 = 读数是 IR 照亮时的旧帧，不可信：只有极高亮度
+     * （>150，真日光过曝级别）才敢判亮，否则维持黑白并恢复 IR。
+     * 2026-12-11 17:36 实测 fresh=0 + luma=105 误切彩色一次。 */
+    if (fresh ? (luma > DN_BRIGHT_LUMA) : (luma > 150)) {
+        s_dn.probe_bright++;
+        return luma;                                  /* 调用方切彩色，IR 保持灭 */
+    }
+    flash_led_set_brightness(config_get()->ir_brightness);
+    return luma;
+}
+
 static void apply_effect(dn_effective_t eff)
 {
     esp_err_t ret = camera_set_day_night(eff == DN_EFFECT_BW ? 1 : 0);
@@ -180,9 +240,33 @@ static void dn_task(void *arg)
         s_dn.luma = luma;
         s_dn.samples++;
 
+        /* 黑白期间周期探环境光（IR 回授把亮阈值顶到 160，常规采样永远判不出白天） */
+        if (s_dn.effective == DN_EFFECT_BW && flash_led_is_on()) {
+            TickType_t now = xTaskGetTickCount();
+            if (s_dn.probe_due == 0) {
+                s_dn.probe_due = now + pdMS_TO_TICKS(DN_PROBE_FIRST_S * 1000);
+            }
+            if ((int32_t)(now - s_dn.probe_due) >= 0) {
+                s_dn.probe_due = now + pdMS_TO_TICKS(DN_PROBE_PERIOD_S * 1000);
+                int amb = probe_ambient();
+                if (amb > DN_BRIGHT_LUMA) {
+                    s_dn.luma = amb;
+                    s_dn.confirm_cnt = 0;
+                    apply_effect(DN_EFFECT_COLOR);
+                    flash_led_set_brightness(0);
+                    continue;   /* 本周期已定案，跳过常规判定 */
+                }
+            }
+        }
+
         /* 迟滞 + 确认计数：暗向累计 -N、亮向累计 +N 才切换（IR 激活时亮阈值抬档防回授） */
-        const int bright_thr = flash_led_is_on() ? DN_IR_BRIGHT_LUMA : DN_BRIGHT_LUMA;
-        if (luma < DN_DARK_LUMA) {
+        const bool ir_on = flash_led_is_on();
+        /* IR 灭（彩色）时没有回授风险，暗门槛直接用亮阈值：否则 luma 落在
+         * [40,65] 死带会停在"彩色 + IR 灭"的又暗又糊画面（2026-12-11 现场：
+         * luma=41 保持彩色）。IR 亮时仍守 40/160 迟滞，由环境光探针判白天。 */
+        const int dark_thr = ir_on ? DN_DARK_LUMA : DN_BRIGHT_LUMA;
+        const int bright_thr = ir_on ? DN_IR_BRIGHT_LUMA : DN_BRIGHT_LUMA;
+        if (luma < dark_thr) {
             s_dn.confirm_cnt = (s_dn.confirm_cnt > 0) ? -1 : s_dn.confirm_cnt - 1;
         } else if (luma > bright_thr) {
             s_dn.confirm_cnt = (s_dn.confirm_cnt < 0) ? 1 : s_dn.confirm_cnt + 1;
@@ -200,7 +284,7 @@ static void dn_task(void *arg)
         }
         if (want != s_dn.effective || !s_dn.probed) {
             apply_effect(want);
-        } else {
+        } else if ((s_dn.samples % DN_HOLD_LOG_EVERY) == 0) {
             ESP_LOGI(TAG, "luma=%d hold %s", luma,
                      s_dn.effective == DN_EFFECT_BW ? "BW" : "color");
         }
@@ -233,6 +317,8 @@ void day_night_get_state(day_night_state_t *out)
     out->luma = s_dn.samples ? s_dn.luma : -1;
     out->samples = s_dn.samples;
     out->switches = s_dn.switches;
+    out->probe_total = s_dn.probe_total;
+    out->probe_bright = s_dn.probe_bright;
 }
 
 #else /* !CONFIG_MIBEE_DAY_NIGHT_AUTO */
@@ -246,6 +332,8 @@ void day_night_get_state(day_night_state_t *out)
     out->effective = DN_EFFECT_COLOR;
     out->bw_supported = false;
     out->luma = -1;
+    out->probe_total = 0;
+    out->probe_bright = 0;
 }
 
 #endif /* CONFIG_MIBEE_DAY_NIGHT_AUTO */

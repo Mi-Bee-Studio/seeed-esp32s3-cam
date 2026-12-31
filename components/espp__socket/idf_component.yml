@@ -1,0 +1,23 @@
+dependencies:
+  espp/base_component: '>=1.0'
+  espp/task: '>=1.0'
+  idf:
+    version: '>=5.0'
+description: Network Socket component for ESP-IDF
+documentation: https://esp-cpp.github.io/espp/network/index.html
+license: MIT
+maintainers:
+- William Emfinger <waemfinger@gmail.com>
+repository: git://github.com/esp-cpp/espp.git
+repository_info:
+  commit_sha: dba90ca0ce8a8a8bf60e4cdac630ec99dbc394ad
+  path: components/socket
+tags:
+- cpp
+- Component
+- Socket
+- TCP
+- UDP
+- Network
+url: https://github.com/esp-cpp/espp/tree/main/components/socket
+version: 1.1.7

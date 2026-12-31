@@ -200,7 +200,11 @@ idf.py fullclean && idf.py set-target esp32s3 && idf.py build
 - **Permission**: User must be in `uucp` group (or dialout on Debian/Ubuntu)
 - **Vendored espp__rtsp**: the RTSP component lives in `components/espp__rtsp/` (NOT
   managed_components) — heavily patched: digest auth (mbedtls), TCP-interleaved RTP,
-  max_sessions cap. `components/` shadows the registry version, so builds are identical
+  max_sessions cap.
+- **Vendored espp__socket（2026-12-08）**: `components/espp__socket/`，
+  唯一改动是 `tcp_socket.cpp::transmit()` 的 write-all（PIT-069）。通过
+  `main/idf_component.yml` 的 `espp/socket: {override_path: ../components/espp__socket}`
+  生效；改这个组件时别再往 `managed_components/` 里改（会被覆盖）。 `components/` shadows the registry version, so builds are identical
   locally and in CI. Do NOT re-add `espp/rtsp` to `main/idf_component.yml`; its deps
   (base_component/socket/task) are declared directly instead, and `main/CMakeLists.txt`
   REQUIRES `espp__rtsp` explicitly. Edit the vendored copy in place.
@@ -684,3 +688,306 @@ RTSP 客户端）连续 **3h54m 零崩溃**，且是在 **80.5-82.5°C 历史最
 双槽同写（@0x10000 + @0x1e0000）**——otadata 指向哪槽就写哪槽之外的槽 =
 新固件静默休眠（2026-11-10 实锤：单槽刷写"成功"但板子跑旧 app，误导排查
 一整晚）。USB 刷写时 Web OTA 槽位翻转照常工作，不受影响。
+
+## 2026-12-04：稳定性排查——调度器 assert / 离网 / RTSP 兼容（已烧录验证）
+
+**现场**：设备从 LAN 消失；串口显示 crash_breaker SAFE（panic_cnt=3），配置
+SSID=SSID-A，而现网已改名 SSID-B（-63dBm ch13；SSID-A 仍
+-29dBm ch6）。`allow_ap_fallback=false` → STA 失败即无入口。用 serialtap NVS
+离线清 limp 恢复；WiFi 回强信号 SSID-A。
+
+**根因与修复**：
+1. **录制任务退出竞态（真凶，实捕 assert）**：recording_task / sd_writer_task
+   先置 `s_task_handle=NULL` 再 `vTaskDelete(NULL)`；`recorder_full_stop` 以
+   句柄为空判定退出，窗口内 `vQueueDelete(s_write_q)` 打到仍阻塞在队列上的
+   writer → `prvSelectHighestPriorityTaskSMP tasks.c:3642
+   (xTaskScheduled==1)` assert（backtrace 全在调度器 + `|<-CORRUPTED`）。
+   改为 EventGroup 退出位（任务最后一步置位），两位齐后才释放队列；超时
+   宁泄漏队列也不删。
+2. **RTSP SDP 非法**：`o=... IN IP4 <host>:<port>` + `c=0.0.0.0` → ffmpeg
+   `Invalid data found`。`o=`/`c=` 改用裸 host（端口只留在 control URL）。
+3. **MJPEG RTP 非标准**：旧 packetizer 把整段 JPEG 当 scan data、偏移从 0
+   起，标准客户端无法重组。改为 RFC 2435：scan 从 SOS 后开始、偏移
+   scan-relative、Type=0(4:2:2)、首包 Q=128 后续 Q=96、仅末包 marker。
+   ffmpeg TCP 实测解出 1280x720。
+4. **RTSP 会话/发送**：`get_num_sessions()` 无锁读 map → 加锁；发送持有全局
+   `session_mutex_` → 改 shared_ptr 快照后释放锁再发（一个零窗口客户端不再
+   钉死新 SETUP）；移除全局 backpressure 冷却（UDP ENOBUFS 连坐 TCP）；
+   移除 per-session 写锁（可能让控制任务卡在 join）。
+5. **内部 DRAM 准入**：每路 MJPEG ≈11KB；3 路 + RTSP 会把内部堆压到 ~17KB。
+   RTSP 门槛 24KB/7KB；MJPEG 门槛 20KB/8KB，且 RTSP 在场时 MJPEG 上限 2。
+   RTSP session/control 栈 8KB→6KB。预算：**3 路 MJPEG 或 2 路 MJPEG+RTSP**。
+6. **日志环每行 malloc**（最长 96KB）→ 栈 512B + 截断；用 `s_ring_total`
+   修正回绕判定（旧 `s_ring_used<=RING_SIZE` 分支永远成立）。
+7. **sdkconfig 可复现性**：`CONFIG_LWIP_TCP_SND_BUF_DEFAULT=49152` /
+   `TCP_WND_DEFAULT=32768` 只在生成 sdkconfig 里，clean build 静默退回 5760
+   （boot log `tcp tx win: 5760` 实锤）。已落 `sdkconfig.defaults`。
+8. **新增 `AT+BRKCLR`**（擦 cam_brk + 重启）：硬件修复后免手工改 NVS，
+   避免设备 forever 停在 SAFE 档。
+
+**验证**：AT+BRKCLR 后 panic_cnt=0；MJPEG 连接/断开 ×5 无重启；RTSP TCP
+`ffmpeg -t 3` 拿到 4 帧（1280x720），单帧 JPEG 可解码；UDP 可出帧（WiFi 丢包
+警告属正常）。
+
+**遗留**：espp TcpSocket 无 SO_SNDTIMEO，零窗口客户端仍可能阻塞 RTSP 发布
+线程（新连接 SETUP 已不被全局锁拖死）；3 路 MJPEG 与 RTSP 不可兼得（内部
+DRAM 预算）；SSID-B 弱信号（-63dBm）会掉线，优先 SSID-A
+（-29dBm）。
+
+## 2026-12-07：每日 02:00 三连崩 = 日志钩子栈溢出（PIT-065，已烧录验证）
+
+**现场**：12-05/06/07 连续三天 **02:00:1x** 各崩 3 次（每次间隔 13.4s，
+第 4 次进 SAFE，03:00 LAN-try、03:31 RESTORE），串口全是
+`prvSelectHighestPriorityTaskSMP tasks.c:3642 (xTaskScheduled == 1)`。
+02:00 是路由器夜间重启时刻；`4303f2d` 的录制退出竞态修复**没有失效**——
+第 2/3 次崩溃时设备连 AP 都没连上，没有 MJPEG/RTSP 客户端，录像任务未启动。
+
+**定位方法**：把 9 次崩溃的前一行日志对齐 → 全部是
+`wifi_manager: Retry N (network failures: …, interval 3000 ms)`，且崩溃在
+7ms 内。这行日志跑在 **FreeRTOS 软件定时器任务**（`Tmr Svc`，
+`CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=2048`）里。回看 12-04 的改动：
+日志环钩子为了去掉 per-line malloc，改成了 `char tmp[512]` **栈**缓冲。
+
+**实测证据**（`AT+STKHWM`）：
+| 状态 | Tmr Svc 余量 |
+|---|---|
+| 日志前 | 1260 B |
+| 该行日志自身消耗 | 784 B |
+| 12-04 版本额外栈缓冲 | +512 B → 合计 1296 B **> 1260 B** |
+
+溢出部分向下踩坏相邻堆块（TCB/链表节点），下一次上下文切换即断言。
+
+**修复**：
+1. `log_upload.c` 钩子改 **PSRAM 静态行缓冲 + 0 超时互斥**（抢不到锁就丢
+   该行，控制台不受影响）——栈开销归零，顺带消除两核并发写 `s_ring_head`
+   的竞态。
+2. `CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH` 2048→**3072**，写进
+   `sdkconfig.defaults`（clean build 复现性：删 sdkconfig 重建后 diff 仅
+   该键变化）。余量 476B → 1420B。
+3. 新增板级扩展 **`AT+WIFIDROP`**（主动断 STA，复现 AP 重启路径；不改配置、
+   自动重连）与 **`AT+STKHWM`**（`Tmr Svc`/`sys_evt`/`ipc1`/`esp_timer`
+   栈高水位，字节）。没有前者就只能等真实 AP 重启才能回归这条路径。
+
+**验证**：`AT+WIFIDROP` ×4（其中一次挂着 2 路 MJPEG + RTSP）零重启零
+assert；`Tmr Svc` 余量 1420B；`/api/logs` 日志环内容正常。
+
+**教训**：vprintf 钩子给**全系统每个任务**加栈开销，必须按最小栈任务
+（2KB）做预算；改日志格式/钩子后先跑 `AT+STKHWM` 看余量，不要只确认
+"控制台能打印"。
+
+## 2026-12-07：第二台 seeed（asus 节点，OV3660）接入管理
+
+**设备**：MAC `74:4d:bd:98:82:18`，挂在 notebook-asus 的 `/dev/ttyACM0`
+（serialtap 设备名同为 `esp32s3-jtag`，靠 peer 区分）。`SELFTEST:
+board=seeed-esp32s3-cam sensor=0x3660`——同型号板、不同传感器，驱动自动
+识别；分辨率被 `CAMERA_RES_BOARD_MAX` 钳到 **UXGA**（旧固件跑的 FHD）。
+
+**入网前的状态**：`v0.3.0-60-g0b4a3fd-dirty`（**2026-07-22**，落后 main
+207 个提交），没有 AT 控制台（`at_command.c` 9 月才加）、没有
+crash_breaker、TCP 窗口还是 6080。自 12-02 起连续 5 天连不上 WiFi
+（`retry 6962`），且无任何远程配置入口 → 只能串口救。
+旧 app 备份：`tmp/old-app-asus-board-20260722.bin`（3.8MB，两槽）。
+
+**已做**：停采集 → esptool 备份 → 全量刷 `v0.4.0-62-gad3b264`
+（bootloader/分区表/app×2/ota_data/spiffs，**不动 NVS**）→ 恢复采集。
+`AT+WIFI=SSID-A,<从 .129 NVS 取的同一份凭据>` 已落 `mibee_cfg`。
+注意：**`AT+WIFI?` 报的是"当前已连接"的 SSID**（见 `at_port_wifi_info`），
+离线时显示 `ssid:(unset)` 属正常，不代表配置没存进去。
+
+**遗留（硬件，非固件）**：刷完仍关联不上，`state: auth -> init (0x200)`
+每次**恰好 1.003s**（认证请求无响应，非密码错——WPA2 密码在后续四次握手
+才校验）。同位置 RSSI 对照（asus 网卡 vs 本板）：
+
+| SSID | asus | 本板 | 差 |
+|---|---|---|---|
+| SSID-A | -49 | -76 | 27 dB |
+| SSID-B | -48 | -81 | 33 dB |
+| SSID-C | -69 | -82 | 13 dB |
+
+强信号统一低 24–33 dB、弱信号被 -83 底噪截平。
+
+**决定性测试（2026-12-07 晚）：让它自己当 AP，量它的发射。**
+`AT+RESTORE` → 空 SSID → `wifi_start_ap()`（ch6 / BW20 / 20dBm，
+SSID=`MiBee Cam-8219`）。20–30cm 外的 asus 网卡扫到 **24 个 BSS**（最强
+-48dBm，含 ch13 的 AP），**完全没有 `MiBee Cam-8219`，也没有任何
+`74:4d:bd:*` OUI**。一个 20dBm 的 AP 在 20cm 处本该是全场最强（-20~-40dBm），
+扫不到 ⇒ **发射链路基本失效**，同时接收低 27dB ⇒ 收发共用的天线/馈线通路
+断了，不是距离/遮挡/密码/AP 黑名单。测试后已用 `AT+WIFI` 恢复 STA 配置。
+
+**最可能原因**：u.FL 座子的机械开关卡在"外接"位（用过外接天线后没回弹），
+板载 PCB 天线被断开、外接口悬空 → 两头都不通。其次是天线走线/匹配元件
+损坏（板子摔过、进过水、ESD）。
+
+**结案（2026-12-09）**：owner 接上外接天线后**立即恢复**：
+`SSID-A -76dBm → -37dBm`（**+39dB**），可见 AP 从 5 个 → 18 个，
+设备连上并以 `<内网IP>` 在线。证实是天线通路（座子开关/悬空）问题，
+不是芯片 RF 前端损坏。随后用 Web OTA 把它从 `v0.4.0-62` 升到
+`v0.4.0-66-g031d435`（带上 12-08 的画质/RTSP 修复），并配 HD / q11 /
+锐度 1 / 自动夜视 / IR 100：实测 MJPEG **8.9fps @ 1280x720**、
+RTSP TCP 5s 出 10 帧、芯片 **51°C**（比 .129 的 70°C 凉很多）。
+**两台 seeed 现在都在线纳管**：`.129`（rpi400，OV5640）与
+`.174`（notebook-asus，OV3660）。
+
+## 2026-12-08：画质优化 + 日志可诊断性（q11 / 锐度转正 / 昼夜探针）
+
+**画质三件事**：
+1. **昼夜引擎锁死黑白 21 小时**（12-07 16:02 切 BW 后，到 12-08 13:22 一直是
+   黑白 + IR 灯常亮）。根因：IR 点亮后画面 luma 恒 ~110，稳稳落在
+   `[DN_DARK_LUMA=40, DN_IR_BRIGHT_LUMA=160]` 死带里 → `confirm_cnt` 永远
+   归 0，白天也无从判亮。修：黑白期间每 **10min 关 IR 1.2s** 采一次纯环境光
+   （`probe_ambient`），越过 65 就切彩色并释放 IR；首次探针在启动后 30s。
+   实测（手动 BW → 切自动）：40s 内回彩色，日志
+   `ambient probe (IR off): luma=114 thr=65` → `auto switch -> color`。
+   顺带修：`camera_set_day_night(mode=2)` 现在直接返回——旧行为在每次
+   `POST /api/camera` 都走"恢复彩色"分支，夜间改任何相机参数画面会闪彩色
+   ≤10s。
+2. **画质旋钮转正**：`cam_brightness/contrast/saturation/sharpness` 在
+   NVS + `POST /api/camera` + SPA 里存在已久，但 **`GET /api/camera` 从不
+   回显**（SPA 见不到键就把整行 `hidden`）**而且值从未写进传感器**——
+   四根滑杆从来没显示过，更没生效。现在：init 末尾 + POST 改动都调
+   `camera_apply_image_settings()` 落 ISP；黑白时跳过饱和度（OV5640 的黑白
+   实现就是清零 CMX 色度行，写饱和度会破坏黑白）。实测锐度边缘方差
+   （1280x720 同场景）：-1→98.2、0→103.5、**+1→110.2**、+2→113.2，
+   默认 +1。
+3. **默认 JPEG 质量 18 → 11**（设备侧 13→11；比较值越小越好）。同场景
+   单帧：q13 38.5KB / q12 39.2KB / **q11 43.0KB** / q10 44.6KB
+   → 比 q13 只 +12% 带宽（@12fps ≈4.1Mbps）。q10 留给 UI 手动。
+
+**日志可诊断性**（96KB 环此前约 5h 被冲掉，故障现场留不住）：
+4. `day_night` 的 `luma=N hold X` 从 **10s 一条降到 60s 一条**
+   （`DN_HOLD_LOG_EVERY=6`，约 -86% 行数）。
+5. SD 重挂载失败退避 **60s → 2min → 5min → 10min**（成功即回落 60s）。
+   没插卡时原实现每 60s 硬试一次，`vfs_fat_sdmmc` 每次刷 2 行 ERROR，
+   ~3000 行/天；插卡恢复仍在 ≤10min 内被发现。
+
+**02:00 现场验证（12-08）**：路由器夜间重启 → WiFi 断 → retry 1/2/3/4 →
+02:01:08 自己连回，**0 assert / 0 重启**。12-04（录制退出竞态）与
+12-07（日志钩子栈溢出）两次修复在真实场景收口。
+
+6. **RTSP 准入门槛按实测修正**（`components/espp__rtsp/src/rtsp_server.cpp`）：
+   旧 24KB/7KB 是 12-07 在"空闲 30KB"时定的；12-08 实测本板空闲内部堆
+   只有 **23559B**（1s×24 采样，瞬态 21.5-22.8KB），门槛比基线还高 →
+   **没人看的时候 RTSP 也在随机被拒**（13:40 实测 total=19427/21387B
+   < 24576B），NVR 侧就是"偶尔连不上"。而 feed 任务（rtsp_video/audio
+   6KB×2）在 server_start 时已常驻，**新连接只需 6KB 控制任务栈**。
+   现改为 **20KB / 6656B**：空闲与 1 路 MJPEG 稳定通过；2 路 MJPEG 时
+   实测最大连续块恰好 6656B（旧 7168 差 512B 被拒）。分配失败走
+   `Task::start()` 返回 false 的既有优雅路径。
+7. **组合预算收紧为"RTSP + 1 路 MJPEG"**（`mjpeg_streamer.c`）。内存门槛
+   过了不代表链路能过：2 路 MJPEG（q11 ≈4.1Mbps/路）+ RTSP 把空口打满，
+   RTSP interleaved 发送进 backpressure → ffmpeg 成功率实测只有 **1/3**
+   （3 轮 soak：183/0/183）。改为 RTSP 在场时 MJPEG 上限 2→**1**，第二路
+   浏览器拿到确定的 **503**（理由入日志），实测 **1 MJPEG + RTSP 3/3**。
+   单独 2-3 路 MJPEG 不受影响。
+
+8. **espp socket 短写修复（PIT-069，已 vendor）**：`TcpSocket::transmit()`
+   原来只调一次 `write()` 且判据 `n >= 0`——**短写也算成功**，TCP-interleaved
+   的 `$`+channel+len 帧被截断后客户端流永久错位（"偶发 Invalid data /
+   长时间拉不出帧，重连才好"的另一半根因）。现把 `espp__socket` vendor 到
+   `components/espp__socket`（与 `espp__rtsp` 同套路），`transmit()` 改成
+   **write-all**：短写续写剩余字节、`EINTR` 重试、`EAGAIN` 在
+   `SO_SNDTIMEO=2s` 下重试、总截止 5s；仍未写完则标记断开返回 false
+   （调用方丢会话，客户端重连），绝不把半帧当成功。
+   `main/idf_component.yml` 的 `espp/socket` 用 **`override_path`** 指向本地
+   副本（注册表版本不再下载）。
+
+**验证口径**：`GET /api/camera` 四键齐全且非 null；`Image settings: ...
+applied 4/4` 在 boot 与每次 POST 后出现；`ambient probe` 日志；
+RTSP 0 路/1 路 MJPEG 均 3/3；第 2 路 MJPEG 得 503；组合负载零重启零 assert。
+
+## 2026-12-09：远程诊断的分层保留（部署后无 USB 的可观测性）
+
+**背景**：设备最终会拔下 USB 部署到别处，串口/serialtap 都不再可用。
+可观测性必须由固件自己把信息送到网络日志系统（VictoriaLogs 的
+`/insert/jsonline`，或其他接受 NDJSON POST 的收集器；serialtap 是 USB
+采集中间件，部署后不适用）。配置：`POST /api/config`
+`{"log_upload_url":"http://host:9428/insert/jsonline"}` 后再
+`{"log_upload_en":true}`（同一请求里改 URL + 开启会被强制关掉，需两步）。
+
+**三层保留策略**（`main/log_upload.c`）：
+
+| 层 | 存储 | 内容 | 生存期 | 写频 |
+|---|---|---|---|---|
+| Hot | 96KB PSRAM 环 | **全部**日志 | 断电即失，约数小时回绕 | 每行日志 |
+| Warm | NVS `cam_evt`，16 条×160B | **重要事件**：assert/Guru/Backtrace/看门狗、crash_brk、SELF-HEAL、昼夜切换、WiFi 连上/断开、SD 初始化失败、OTA | 跨重启、跨断网 | 有新事件且 ≥60s 一条 |
+| Cold | NVS `cam_brk`，8 条 | 每 5min 的 heap/temp 快照 | 跨重启 | 5min |
+
+**硬件影响（设计红线）**：
+- 日志钩子（`ring_tee_vprintf`）跑在**任意任务上下文**（包括 2KB 栈的
+  定时器任务、panic 路径）：只做分类 + `memcpy`，**绝不写 flash、绝不阻塞**。
+- Warm 落盘只在 health 任务里做：有新事件才写、60s 限频、单条 ≤160B。
+  实测一次事件风暴（断链 + 昼夜两次切换）只落 7 条、一次 commit。
+- NVS 状态日志由 55s 降到 5min（24x7 的磨损与缓存停顿）。
+- 需要丢弃时**只丢 Hot**（钩子拿不到行锁就丢该行）；Warm/Cold 数量有界，
+  不会因日志量增长。
+
+**上传**：
+- 开机报告（带上次重启的 NVS 日志 + 全部未确认 Warm 条目）。
+- 周期上报（10min，失败指数退避到 60min 封顶；WiFi 未连跳过）。
+- 增量游标：Hot 只发上次成功之后的新增（`s_uploaded_total`），Warm 用
+  NVS `eupl` 游标，**HTTP 2xx 之后才前进** → 断网期间不丢、恢复后不重复。
+- 堆门槛：内部堆 ≥12KB 且连续块 ≥5KB 才起上传任务（6KB 栈 + http 缓冲），
+  否则本轮跳过。
+
+**/metrics 同步补齐**（此前 `esp_rtsp_clients` 是硬编码 0）：
+`esp_internal_heap_min_free_bytes`（启动后历史最低，实测曾到 2795B）、
+`esp_internal_heap_largest_block_bytes`、`esp_wifi_disconnect_total`、
+`esp_wifi_retry_total`、`esp_mjpeg_clients/reject_total`、
+`esp_daynight_{samples,switch,probe,probe_bright}_total`、
+`esp_task_stack_hwm_bytes{task=…}`。缓冲改 PSRAM 分配并扩到 16KB
+（原 8KB 内部堆已用 7721B）。
+
+## 2026-12-11：三天运行复盘（12-09 ~ 12-11）
+
+| 日期 | .129 (OV5640) | .174 (OV3660) |
+|---|---|---|
+| 12-09 | 调试日（多次刷写）；两次 abort 均在调试窗口内 | OTA 6 次（我方操作） |
+| 12-10 | **全天 0 重启 0 assert** | **全天 0 重启 0 assert** |
+| 12-11 | 1 次 assert（采集代重叠，PIT-071，已修） | 1 次 abort（RTSP pthread 创建失败，PIT-025 残余） |
+
+**已修（v0.4.0-72-g844d426）**：PIT-071 采集代生命周期串行化 +
+WiFi 重连定时器"连上即停"（此前已连接状态下每 60s 仍 `esp_wifi_connect()`，
+数天累计 `Retry 551`，持续搅动 lwIP 缓冲与内部堆）。
+
+**优化结论**：
+- 稳定性：02:00 路由器重启连续 3 天不再触发崩溃（12-08 起）；12-10 全天零事件。
+- 内部堆：空闲基线 ~23.5KB，历史最低 2.8-4.7KB 出现在启动瞬态；
+  `esp_internal_heap_min_free_bytes` 可在 /metrics 跟踪。
+- 温度：.129 52-68°C（随推流负载），.174 55-60°C。
+- 遗留：RTSP 会话 churn（外部客户端每分钟重建）是堆抖动主源；
+  `espp__task` 的 `std::thread` 失败会 abort（建议后续 vendor 改
+  `xTaskCreate`）。
+
+## 2026-12-11（续）：espp Task 改 xTaskCreate + 日夜死带补漏
+
+1. **espp__task vendor 并改写 ESP 分支**（PIT-072）：`std::thread` 在
+   `-fno-exceptions` 下创建失败即 abort（12-11 asus 板实捕）。改用
+   `xTaskCreatePinnedToCoreWithCaps`（失败返回 false）+ 退出信号量 join。
+   `main/idf_component.yml` 不需要改（`components/` 本地副本自动优先于
+   managed 组件，实测 build.ninja 引用了本地路径）。
+2. **日夜死带补漏**（PIT-066 后续）：IR 灭时暗门槛 40 → 65（无回授风险），
+   避免 [40,65] 死带里停在"彩色 + IR 灭"。实测 luma=41 的暗房间 20s 内
+   切 BW+IR（luma 108），探针 `fresh=1 luma=18` 正确判暗并恢复 IR。
+3. RTSP 实测：重启后连续 2 次会话成功，第 3 次因内部堆（min 2267B）被门槛
+   拒绝——这是既有的内部 DRAM 预算边界（PIT-068），非本次回归；任务创建
+   路径无 abort、无 pthread 错误。
+
+## 2026-12-11（晚）：全任务栈审计 + 内部 DRAM 回收
+
+**做法**：`AT+STKHWM` 扩展为全任务快照（`uxTaskGetSystemState`，需
+`CONFIG_FREERTOS_USE_TRACE_FACILITY=y`，已落 defaults），在空闲与
+MJPEG+RTSP+全 API 负载下各测一次，按"最坏观测值 + 余量"裁剪：
+
+| 任务 | 原栈 | 负载下余量 | 新栈 |
+|---|---|---|---|
+| recorder | 10240 | 8652B | **8192** |
+| httpd | 16384 | 8560B | **12288** |
+
+结果：内部堆空闲基线 ~23.5KB → **41KB**（重启后实测），全部 11 个 API
+端点 200，裁剪后负载余量 recorder 6.6KB / httpd 4.5KB。其余任务
+（wifi/tcpip/mjpeg_cli/Tmr Svc/esp_timer…）余量已合理，未动；
+sd_writer（余 7.4KB）无 SD 卡无法验证写盘路径，保守保留。
+
+**RTSP 组合压力**：1 路 MJPEG + RTSP 3 次尝试 2 次成功（修前最差 1/3）。
+残余失败仍是发送背压（两路并发发送 + 空口拥塞时 5s 截止被击穿），
+属已知边界。

@@ -34,6 +34,8 @@
 #include "video_recorder.h"
 #include "csi_motion.h"   /* 契约 v1.7：CSI 调参键族热应用 + AT+CSI 快照 */
 #include "wifi_channel_health.h"   /* 契约 v1.7 ①b：信道健康快照 */
+#include "crash_breaker.h" /* 板级扩展：AT+BRKCLR 清除自愈断路器状态 */
+#include "esp_wifi.h"      /* AT+WIFIDROP：断链复现（板级扩展） */
 
 static const char *TAG = "at_port";
 
@@ -809,10 +811,68 @@ static esp_err_t ext_chhealth_handler(const char *cmd)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+/* AT+BRKCLR —— 清除 PIT-062 自愈断路器（cam_brk NVS 命名空间）并重启。
+ * 硬件根因（排线/电源/相机）修复后，设备否则会一直停在 SAFE AP-only 档
+ * 直到 60min+30min 自愈周期走完；台架/现场都需要一个立即恢复入口。
+ * 只读回执不含密钥；操作幂等。 */
+static esp_err_t ext_brkclr_handler(const char *cmd)
+{
+    (void)cmd;
+    crash_breaker_reset();
+    at_port_write("+BRKCLR: breaker cleared, rebooting\r\nOK\r\n");
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+    return ESP_OK;   /* not reached */
+}
+
+/* AT+WIFIDROP —— 主动断开 STA，复现"AP 重启 → 重连定时器"路径。
+ * 2026-12-05/06/07 每日 02:00 的崩溃就发生在该路径（Tmr Svc 栈溢出，
+ * 见 PITFALLS PIT-065）；没有这条命令就只能等真实 AP 重启才能回归。
+ * 只断链、不改配置；wifi_manager 会按既有退避策略自动重连。 */
+static esp_err_t ext_wifidrop_handler(const char *cmd)
+{
+    (void)cmd;
+    esp_err_t err = esp_wifi_disconnect();
+    char line[80];
+    snprintf(line, sizeof(line), "+WIFIDROP: %s\r\nOK\r\n", esp_err_to_name(err));
+    at_port_write(line);
+    return ESP_OK;
+}
+
+/* AT+STKHWM —— 关键小栈任务栈高水位（字节，越小越危险）。
+ * vprintf 日志钩子会给**每个**任务加栈开销，小栈任务（Tmr Svc 2KB、
+ * sys_evt 4KB）是首要受害者；改动日志格式/钩子后用它核对余量。 */
+static esp_err_t ext_stkhwm_handler(const char *cmd)
+{
+    (void)cmd;
+    /* 全任务快照：栈高水位（字节，越小越危险）+ 优先级。用于在真实负载下
+     * 找到可裁剪的大栈任务（内部 DRAM 是本板最稀缺的资源）。 */
+    UBaseType_t n = uxTaskGetNumberOfTasks();
+    TaskStatus_t *arr = (TaskStatus_t *)malloc(n * sizeof(TaskStatus_t) + 64);
+    if (!arr) {
+        at_port_write("+ERROR: no mem\r\n");
+        return ESP_FAIL;
+    }
+    n = uxTaskGetSystemState(arr, n, NULL);
+    char line[96];
+    for (UBaseType_t i = 0; i < n; i++) {
+        snprintf(line, sizeof(line), "+STKHWM: %-16s prio=%2u hwm=%u\r\n",
+                 arr[i].pcTaskName, (unsigned)arr[i].uxCurrentPriority,
+                 (unsigned)arr[i].usStackHighWaterMark);
+        at_port_write(line);
+    }
+    free(arr);
+    at_port_write("OK\r\n");
+    return ESP_OK;
+}
+
 static const at_ext_cmd_t s_ext_cmds[] = {
     { "CSI",   "CSI? (live sensing snapshot)",        ext_csi_handler },
     { "CSICAL", "CSICAL (trigger recalibration)",     ext_csical_handler },
     { "CHHEALTH", "CHHEALTH? | CHHEALTH=SCAN (channel health)", ext_chhealth_handler },
+    { "BRKCLR", "BRKCLR (clear crash breaker + reboot)", ext_brkclr_handler },
+    { "WIFIDROP", "WIFIDROP (drop STA to test reconnect path)", ext_wifidrop_handler },
+    { "STKHWM", "STKHWM (small-task stack high-water marks)", ext_stkhwm_handler },
 };
 
 const at_ext_cmd_t *at_port_ext_cmds(int *count)

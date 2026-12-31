@@ -37,6 +37,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include "freertos/event_groups.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -112,6 +113,24 @@ typedef struct {
 
 static QueueHandle_t s_write_q = NULL;
 static TaskHandle_t s_writer_handle = NULL;
+
+/* 任务退出握手（2026-12-04 调度器 assert 修复）：
+ * recording_task / sd_writer_task 都在 self-delete 前把句柄置 NULL，旧
+ * recorder_full_stop 以 "句柄==NULL" 判断退出 → 句柄已空但任务尚未真正
+ * vTaskDelete(NULL) 的窗口里删掉 s_write_q，若 writer 还阻塞在队列上，
+ * vQueueDelete 会打穿就绪链表 → prvSelectHighestPriorityTaskSMP
+ * (xTaskScheduled==1) assert。改为任务在"最后一步"置位退出位，stop 等
+ * 两个位都到齐后才释放队列。 */
+#define REC_EXIT_RECORDER BIT0
+#define REC_EXIT_WRITER   BIT1
+static EventGroupHandle_t s_exit_eg = NULL;
+
+/* 采集"代"的生命周期锁（2026-12-11，PIT-071）：acquire/release/start/stop
+ * 必须串行。旧实现里 recorder_preview_release 先置 IDLE、在锁外调
+ * full_stop（最长等 10s），并发的 acquire 看到 IDLE 就 spawn 新一代，
+ * 而老一代任务还在读全局 s_write_q/s_state → 对新队列并发收发、
+ * 甚至 xQueueReceive(NULL) 断言（12-11 11:09 实捕）。 */
+static SemaphoreHandle_t s_life_mtx = NULL;
 
 /* Resolution → pixel dimensions（家族刻度 framesize_t：10=VGA … 15=UXGA，
  * 契约 v1.3 §5；与 camera_driver.c res_to_framesize 恒等映射同源） */
@@ -823,9 +842,10 @@ static void sd_writer_task(void *arg)
         }
         frame_buf_release(wmsg.fb);
     }
-    /* Drain remaining queue on stop */
+    /* Drain remaining queue on stop（防御：队列已被回收时直接退出，
+     * 绝不 xQueueReceive(NULL) 断言） */
     write_msg_t wmsg;
-    while (xQueueReceive(s_write_q, &wmsg, 0)) {
+    while (s_write_q && xQueueReceive(s_write_q, &wmsg, 0)) {
         if (wmsg.fb == NULL) {
             if (s_task_handle) xTaskNotifyGive(s_task_handle);
             continue;
@@ -834,9 +854,9 @@ static void sd_writer_task(void *arg)
         frame_buf_release(wmsg.fb);
     }
     esp_task_wdt_delete(NULL);
-    /* 必须先置空句柄再自删：recorder_stop 的等待循环靠它判断任务已退出，
-     * 否则等满 10s 后对已释放的 TCB vTaskDelete → uxListRemoved 崩溃
-     * （2026-09-03 两次停录后 LoadProhibited 重启，栈定位此处） */
+    /* 退出握手：置位后不再触碰 s_write_q；full_stop 见到位才释放队列。
+     * 仍置空句柄供状态观测；真正的回收由本任务 self-delete 完成。 */
+    if (s_exit_eg) xEventGroupSetBits(s_exit_eg, REC_EXIT_WRITER);
     s_writer_handle = NULL;
     vTaskDelete(NULL);
 }
@@ -1242,6 +1262,9 @@ static void recording_task(void *arg)
     esp_task_wdt_delete(NULL);
 
     ESP_LOGI(TAG, "Recording task exiting");
+    /* 退出握手：置位表示已走完所有队列/段收尾，full_stop 可安全释放队列。
+     * 置空句柄仅供观测；任务随后 self-delete，避免被外部 vTaskDelete 竞态。 */
+    if (s_exit_eg) xEventGroupSetBits(s_exit_eg, REC_EXIT_RECORDER);
     s_task_handle = NULL;
     vTaskDelete(NULL);
 }
@@ -1261,6 +1284,20 @@ esp_err_t recorder_init(void)
         ESP_LOGE(TAG, "Failed to create mutex");
         return ESP_ERR_NO_MEM;
     }
+    if (!s_life_mtx) {
+        s_life_mtx = xSemaphoreCreateMutex();
+        if (!s_life_mtx) {
+            ESP_LOGE(TAG, "Failed to create lifecycle mutex");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (!s_exit_eg) {
+        s_exit_eg = xEventGroupCreate();
+        if (!s_exit_eg) {
+            ESP_LOGE(TAG, "Failed to create exit event group");
+            return ESP_ERR_NO_MEM;
+        }
+    }
     s_state = RECORDER_IDLE;
     ESP_LOGI(TAG, "Recorder initialized");
     return ESP_OK;
@@ -1273,16 +1310,20 @@ esp_err_t recorder_start(void)
 {
     if (!s_mutex) return ESP_ERR_INVALID_STATE;
 
+    /* 生命周期锁：与 preview acquire/release、full_stop 串行（PIT-071） */
+    if (s_life_mtx) xSemaphoreTake(s_life_mtx, portMAX_DELAY);
     xSemaphoreTake(s_mutex, portMAX_DELAY);
 
     if (s_state == RECORDER_RECORDING) {
         xSemaphoreGive(s_mutex);
+        if (s_life_mtx) xSemaphoreGive(s_life_mtx);
         return ESP_OK;   /* already recording */
     }
 
     if (s_state == RECORDER_PAUSED) {
         s_state = RECORDER_RECORDING;
         xSemaphoreGive(s_mutex);
+        if (s_life_mtx) xSemaphoreGive(s_life_mtx);
         ESP_LOGI(TAG, "Recording resumed");
         return ESP_OK;
     }
@@ -1292,6 +1333,7 @@ esp_err_t recorder_start(void)
          * 重新开分段，避免任务重启造成流断流。 */
         s_state = RECORDER_RECORDING;
         xSemaphoreGive(s_mutex);
+        if (s_life_mtx) xSemaphoreGive(s_life_mtx);
         ESP_LOGI(TAG, "Recording started (from preview)");
         LOG_EVENT(LOG_EVENT_REC_STARTED, "recording started");
         ws_broadcast("recording_started", "{}");
@@ -1301,6 +1343,7 @@ esp_err_t recorder_start(void)
 
     esp_err_t err = spawn_capture_tasks_locked();
     xSemaphoreGive(s_mutex);
+    if (s_life_mtx) xSemaphoreGive(s_life_mtx);
     if (err != ESP_OK) {
         return err;
     }
@@ -1325,27 +1368,14 @@ if (config_get()->timelapse_enabled && config_get()->timelapse_mode == 1) {
     motion_detector_start();
 }
 
-    BaseType_t ret = xTaskCreatePinnedToCore(
-        recording_task,
-        "recorder",
-        10240,   /* increased for motion detection JPEG decode */
-        NULL,
-        3,          /* priority 3 — below audio_capture (5) to prevent audio dropouts during SD writes */
-        &s_task_handle,
-        0);         /* KEEP Core 0 — moving to Core 1 would make recorder the
-               * highest-prio user task there (prio 3 > streamers' prio 2),
-               * preempting mjpeg_cli/rtsp_video and hurting stream smoothness */
-
-    if (ret != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create recording task");
-        s_state = RECORDER_IDLE;
-        return ESP_FAIL;
+    /* 新一代任务启动前清退出位（上一代已由 full_stop 收割） */
+    if (s_exit_eg) {
+        xEventGroupClearBits(s_exit_eg, REC_EXIT_RECORDER | REC_EXIT_WRITER);
     }
 
-    /* Create write queue and dedicated SD writer task (Core 1, prio 2).
-     * Depth 4: each slot is a PSRAM-copied frame; 2 extra slots absorb SD
-     * transient stalls (card GC / FAT sync) that used to drop frames when
-     * the queue hit its old depth of 2. */
+    /* 先建写队列 + writer，最后建 recorder（2026-12-11）：旧顺序在
+     * writer 创建失败（内部堆不足）时留下一个已运行、随后对着 NULL 队列
+     * xQueueSend 的 recorder 任务（12-11 实捕 assert）。 */
     s_write_q = xQueueCreate(4, sizeof(write_msg_t));
     if (!s_write_q) {
         ESP_LOGE(TAG, "Failed to create write queue");
@@ -1368,6 +1398,33 @@ if (config_get()->timelapse_enabled && config_get()->timelapse_mode == 1) {
         return ESP_FAIL;
     }
 
+    BaseType_t ret = xTaskCreatePinnedToCore(
+        recording_task,
+        "recorder",
+        8192,    /* 2026-12-11 全任务栈实测：负载下余量 8652B（用 ~1.6KB），
+                  * 原 10240 过度预留。运动检测解码已在自己的 8KB 任务里。 */
+        NULL,
+        3,          /* priority 3 — below audio_capture (5) to prevent audio dropouts during SD writes */
+        &s_task_handle,
+        0);         /* KEEP Core 0 — moving to Core 1 would make recorder the
+               * highest-prio user task there (prio 3 > streamers' prio 2),
+               * preempting mjpeg_cli/rtsp_video and hurting stream smoothness */
+
+    if (ret != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create recording task");
+        /* writer 已在跑：置 IDLE 让它自行退出，等退出位后再释放队列 */
+        s_state = RECORDER_IDLE;
+        if (s_exit_eg) {
+            xEventGroupWaitBits(s_exit_eg, REC_EXIT_WRITER, pdFALSE, pdTRUE,
+                                pdMS_TO_TICKS(2000));
+        }
+        if (s_write_q) {
+            vQueueDelete(s_write_q);
+            s_write_q = NULL;
+        }
+        return ESP_FAIL;
+    }
+
     return ESP_OK;
 }
 
@@ -1375,27 +1432,34 @@ if (config_get()->timelapse_enabled && config_get()->timelapse_mode == 1) {
  * emit_events：用户停录像时播 recording_stopped；预览自然收尾不播（用户没在录像）。 */
 static void recorder_full_stop(bool emit_events)
 {
-    /* Wait for both tasks to finish — recording_task uses 5s watchdog chunks,
-     * sd_writer_task drains remaining queue on exit. Extended to 10s total. */
-    int waited = 0;
-    while ((s_task_handle != NULL || s_writer_handle != NULL) && waited < 10000) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        waited += 100;
+    /* 等两个任务各自发出"最后一步"退出位（不再触碰队列）。旧实现等句柄
+     * 变 NULL——那发生在 self-delete 之前，窗口里删队列会打穿阻塞任务的
+     * 就绪链表（2026-12-04 实捕 prvSelectHighestPriorityTaskSMP assert）。 */
+    bool exited = false;
+    if (s_exit_eg) {
+        const EventBits_t want = REC_EXIT_RECORDER | REC_EXIT_WRITER;
+        EventBits_t got = xEventGroupWaitBits(s_exit_eg, want, pdFALSE, pdTRUE,
+                                             pdMS_TO_TICKS(10000));
+        exited = ((got & want) == want);
+    }
+    if (!exited) {
+        ESP_LOGE(TAG, "Capture tasks did not signal exit in 10s — keeping queue "
+                      "allocated to avoid scheduler corruption");
     }
 
 /* Cleanup motion detector */
 motion_detector_deinit();
 
-    if (s_task_handle != NULL) {
-        vTaskDelete(s_task_handle);
-        s_task_handle = NULL;
-    }
-    if (s_writer_handle != NULL) {
-        vTaskDelete(s_writer_handle);
-        s_writer_handle = NULL;
-    }
-    if (s_write_q) {
-        vQueueDelete(s_write_q);
+    s_task_handle = NULL;    /* 任务自行 self-delete，不由外部 vTaskDelete */
+    s_writer_handle = NULL;
+    if (exited) {
+        if (s_write_q) {
+            vQueueDelete(s_write_q);
+            s_write_q = NULL;
+        }
+    } else {
+        /* 超时：队列可能仍有阻塞任务，释放会触发就绪链表断言。宁可泄漏
+         * 一个队列（下次 spawn 新建），也不制造不可恢复的调度器腐坏。 */
         s_write_q = NULL;
     }
 
@@ -1413,10 +1477,12 @@ esp_err_t recorder_stop(void)
 {
     if (!s_mutex) return ESP_ERR_INVALID_STATE;
 
+    if (s_life_mtx) xSemaphoreTake(s_life_mtx, portMAX_DELAY);
     xSemaphoreTake(s_mutex, portMAX_DELAY);
 
     if (s_state != RECORDER_RECORDING && s_state != RECORDER_PAUSED) {
         xSemaphoreGive(s_mutex);
+        if (s_life_mtx) xSemaphoreGive(s_life_mtx);
         return ESP_OK;
     }
 
@@ -1425,6 +1491,7 @@ esp_err_t recorder_stop(void)
          * 循环内 write_to_sd 变 false 会走既有分段收尾路径干净关段。 */
         s_state = RECORDER_PREVIEW;
         xSemaphoreGive(s_mutex);
+        if (s_life_mtx) xSemaphoreGive(s_life_mtx);
         ESP_LOGI(TAG, "Recording stopped — capture continues for %u stream viewer(s)",
                  s_preview_refs);
         LOG_EVENT(LOG_EVENT_REC_STOPPED, "recording stopped");
@@ -1435,12 +1502,14 @@ esp_err_t recorder_stop(void)
     s_state = RECORDER_IDLE;   /* task checks this and exits */
     xSemaphoreGive(s_mutex);
     recorder_full_stop(true);
+    if (s_life_mtx) xSemaphoreGive(s_life_mtx);
     return ESP_OK;
 }
 
 void recorder_preview_acquire(const char *who)
 {
     if (!s_mutex) return;
+    if (s_life_mtx) xSemaphoreTake(s_life_mtx, portMAX_DELAY);
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     s_preview_refs++;
     if (s_state == RECORDER_IDLE) {
@@ -1453,12 +1522,16 @@ void recorder_preview_acquire(const char *who)
         }
     }
     xSemaphoreGive(s_mutex);
+    if (s_life_mtx) xSemaphoreGive(s_life_mtx);
     ESP_LOGI(TAG, "Preview acquire by %s (refs=%u)", who, s_preview_refs);
 }
 
 void recorder_preview_release(const char *who)
 {
     if (!s_mutex) return;
+    /* 生命周期锁必须覆盖到 full_stop 结束：否则并发的 acquire 看到
+     * IDLE 就会 spawn 新一代，而老任务还在退出中（PIT-071）。 */
+    if (s_life_mtx) xSemaphoreTake(s_life_mtx, portMAX_DELAY);
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (s_preview_refs > 0) {
         s_preview_refs--;
@@ -1474,6 +1547,7 @@ void recorder_preview_release(const char *who)
     } else {
         ESP_LOGI(TAG, "Preview release by %s (refs=%u)", who, s_preview_refs);
     }
+    if (s_life_mtx) xSemaphoreGive(s_life_mtx);
 }
 
 /**

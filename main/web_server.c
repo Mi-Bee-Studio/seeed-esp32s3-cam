@@ -66,6 +66,7 @@
 #include "ota_updater.h"
 #include "audio_broadcaster.h"
 #include "mjpeg_streamer.h"
+#include "rtsp_server.h"
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -534,6 +535,10 @@ static esp_err_t api_config_get_handler(httpd_req_t *req)
     cJSON_AddStringToObject(data, "webdav_base_path", cfg->webdav_base_path);
     cJSON_AddBoolToObject(data, "alert_webhook_enabled", cfg->alert_webhook_enabled);
     cJSON_AddStringToObject(data, "alert_webhook_url", cfg->alert_webhook_url);
+    /* 日志上报（板级扩展 PIT-062）：此前只有 POST 可写、GET 不回显，
+     * SPA 无法显示当前值也无法恢复编辑（2026-12-09 补） */
+    cJSON_AddBoolToObject(data, "log_upload_en", cfg->log_upload_en);
+    cJSON_AddStringToObject(data, "log_upload_url", cfg->log_upload_url);
 
     cJSON_AddBoolToObject(data, "sd_present", storage_is_available());
 
@@ -1809,9 +1814,12 @@ static esp_err_t metrics_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/plain");
     set_cors_headers(req);
 
-    /* Allocate from heap to avoid stack overflow on HTTPD task (default 4KB stack) */
-    const int buf_size = 8192;
-    char *buf = malloc(buf_size);
+    /* 缓冲从 PSRAM 分配（原 8KB 内部堆已用掉 7721B，加诊断指标必截断；
+     * 内部堆只剩 ~23KB，扩容到 16KB 会经常分配失败）。httpd 发送不要求
+     * DMA 内存，PSRAM 完全够用。 */
+    const int buf_size = 16384;
+    char *buf = heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM);
+    if (!buf) buf = malloc(buf_size);
     if (!buf) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
@@ -1920,7 +1928,7 @@ static esp_err_t metrics_handler(httpd_req_t *req)
         "esp_upload_failure_total %d\n"
         "# HELP esp_rtsp_clients Number of connected RTSP clients\n"
         "# TYPE esp_rtsp_clients gauge\n"
-        "esp_rtsp_clients 0\n"
+        "esp_rtsp_clients %d\n"
         "# HELP esp_frames_dropped_total Total frames dropped due to write backlog\n"
         "# TYPE esp_frames_dropped_total counter\n"
         "esp_frames_dropped_total %lu\n",
@@ -1938,7 +1946,75 @@ static esp_err_t metrics_handler(httpd_req_t *req)
         wifi_rssi,
         upload_success,
         upload_failure,
+        rtsp_server_client_count(),
         (unsigned long)frames_dropped);
+
+    /* --- MiBee 诊断指标（2026-12-09）---
+     * 来自多次"偶发问题"排查的教训：只看当前值不够，要历史最低水位和累计
+     * 计数（日志环会被冲掉，计数器不会）。只读快照，全部无副作用。 */
+    {
+        day_night_state_t dn = {0};
+        day_night_get_state(&dn);
+        uint32_t wifi_disc = 0, wifi_retry = 0;
+        wifi_get_diag(&wifi_disc, &wifi_retry);
+        uint32_t mjpeg_clients = 0, mjpeg_rejects = 0;
+        mjpeg_streamer_get_diag(&mjpeg_clients, &mjpeg_rejects);
+        len += snprintf(buf + len, buf_size - len,
+            "# HELP esp_internal_heap_min_free_bytes Internal RAM low watermark since boot\n"
+            "# TYPE esp_internal_heap_min_free_bytes gauge\n"
+            "esp_internal_heap_min_free_bytes %lu\n"
+            "# HELP esp_internal_heap_largest_block_bytes Largest free internal block now\n"
+            "# TYPE esp_internal_heap_largest_block_bytes gauge\n"
+            "esp_internal_heap_largest_block_bytes %lu\n"
+            "# HELP esp_wifi_disconnect_total WiFi disconnect events\n"
+            "# TYPE esp_wifi_disconnect_total counter\n"
+            "esp_wifi_disconnect_total %lu\n"
+            "# HELP esp_wifi_retry_total WiFi reconnect timer firings\n"
+            "# TYPE esp_wifi_retry_total counter\n"
+            "esp_wifi_retry_total %lu\n"
+            "# HELP esp_mjpeg_clients Active MJPEG clients\n"
+            "# TYPE esp_mjpeg_clients gauge\n"
+            "esp_mjpeg_clients %lu\n"
+            "# HELP esp_mjpeg_reject_total MJPEG connections rejected (slots/heap/RTSP reserve)\n"
+            "# TYPE esp_mjpeg_reject_total counter\n"
+            "esp_mjpeg_reject_total %lu\n"
+            "# HELP esp_daynight_samples_total Day/night luma samples\n"
+            "# TYPE esp_daynight_samples_total counter\n"
+            "esp_daynight_samples_total %lu\n"
+            "# HELP esp_daynight_switch_total Day/night effect switches\n"
+            "# TYPE esp_daynight_switch_total counter\n"
+            "esp_daynight_switch_total %lu\n"
+            "# HELP esp_daynight_probe_total Ambient-light probes (IR off)\n"
+            "# TYPE esp_daynight_probe_total counter\n"
+            "esp_daynight_probe_total %lu\n"
+            "# HELP esp_daynight_probe_bright_total Ambient probes judged bright\n"
+            "# TYPE esp_daynight_probe_bright_total counter\n"
+            "esp_daynight_probe_bright_total %lu\n"
+            "# HELP esp_daynight_luma Latest day/night luma sample\n"
+            "# TYPE esp_daynight_luma gauge\n"
+            "esp_daynight_luma %d\n",
+            (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+            (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+            (unsigned long)wifi_disc, (unsigned long)wifi_retry,
+            (unsigned long)mjpeg_clients, (unsigned long)mjpeg_rejects,
+            (unsigned long)dn.samples, (unsigned long)dn.switches,
+            (unsigned long)dn.probe_total, (unsigned long)dn.probe_bright,
+            dn.luma);
+        /* 关键小栈任务栈余量：Tmr Svc 曾因日志钩子溢出（PIT-065） */
+        static const char *const task_names[] = {
+            "Tmr Svc", "sys_evt", "ipc0", "ipc1", "esp_timer",
+        };
+        len += snprintf(buf + len, buf_size - len,
+            "# HELP esp_task_stack_hwm_bytes Task stack high-water mark (bytes free)\n"
+            "# TYPE esp_task_stack_hwm_bytes gauge\n");
+        for (size_t i = 0; i < sizeof(task_names) / sizeof(task_names[0]); i++) {
+            TaskHandle_t h = xTaskGetHandle(task_names[i]);
+            if (!h) continue;
+            len += snprintf(buf + len, buf_size - len,
+                "esp_task_stack_hwm_bytes{task=\"%s\"} %u\n",
+                task_names[i], (unsigned)uxTaskGetStackHighWaterMark(h));
+        }
+    }
 
     /* ======================================================== */
     /*  Section 2: node_exporter compatible metrics             */
@@ -2219,6 +2295,12 @@ static cJSON *camera_state_json(void)
     /* 契约扩展（2026-09-04）：画质滑杆边界由板端声明，前端据此钳制输入 */
     cJSON_AddNumberToObject(data, "quality_min", CAMERA_QUALITY_MIN);
     cJSON_AddNumberToObject(data, "quality_max", CAMERA_QUALITY_MAX);
+    /* 契约 v2.4（2026-12-08）：ISP 画质旋钮回显——缺省时 SPA 会隐藏这四行；
+     * 2026-12-08 之前本响应没这几个键，滑杆从来没显示过（也没落过 ISP）。 */
+    cJSON_AddNumberToObject(data, "cam_brightness", (double)cfg->cam_brightness);
+    cJSON_AddNumberToObject(data, "cam_contrast", (double)cfg->cam_contrast);
+    cJSON_AddNumberToObject(data, "cam_saturation", (double)cfg->cam_saturation);
+    cJSON_AddNumberToObject(data, "cam_sharpness", (double)cfg->cam_sharpness);
     cJSON_AddNumberToObject(data, "cam_fps", (double)cfg->cam_fps);
     cJSON_AddBoolToObject(data, "cam_vflip", cfg->cam_vflip);
     cJSON_AddBoolToObject(data, "cam_hmirror", cfg->cam_hmirror);
@@ -2298,6 +2380,31 @@ static esp_err_t api_camera_post_handler(httpd_req_t *req)
         cfg->cam_vflip = item->valueint != 0;
     if ((item = cJSON_GetObjectItem(json, "cam_hmirror")))
         cfg->cam_hmirror = item->valueint != 0;
+    /* 画质旋钮（契约 v2.4，-2..+2）：2026-12-08 起真正落 ISP；
+     * 此前只存 NVS/回显，SPA 滑杆无效。 */
+    bool image_changed = false;
+    const struct { const char *key; int8_t *dst; } img_keys[] = {
+        { "cam_brightness", &cfg->cam_brightness },
+        { "cam_contrast",   &cfg->cam_contrast },
+        { "cam_saturation", &cfg->cam_saturation },
+        { "cam_sharpness",  &cfg->cam_sharpness },
+    };
+    for (size_t i = 0; i < sizeof(img_keys) / sizeof(img_keys[0]); i++) {
+        if ((item = cJSON_GetObjectItem(json, img_keys[i].key))) {
+            int val = item->valueint;
+            if (val < -2 || val > 2) {
+                char msg[80];
+                snprintf(msg, sizeof(msg), "Invalid %s (must be -2..2)", img_keys[i].key);
+                cJSON_Delete(json);
+                config_unlock();
+                return json_error(req, msg, HTTPD_400_BAD_REQUEST);
+            }
+            if (*img_keys[i].dst != (int8_t)val) {
+                *img_keys[i].dst = (int8_t)val;
+                image_changed = true;
+            }
+        }
+    }
     if ((item = cJSON_GetObjectItem(json, "day_night_mode"))) {
         int val = item->valueint;
         if (val < 0 || val > 2) {
@@ -2331,6 +2438,7 @@ static esp_err_t api_camera_post_handler(httpd_req_t *req)
      * 响应带 ignored 键集（本 handler 实际消费的键即已知集） */
     static const char *known_keys[] = {
         "cam_framesize", "cam_quality", "cam_vflip", "cam_hmirror",
+        "cam_brightness", "cam_contrast", "cam_saturation", "cam_sharpness",
         "day_night_mode", "ir_gpio", "ir_brightness",
     };
     cJSON *ignored = cJSON_CreateArray();
@@ -2354,6 +2462,9 @@ static esp_err_t api_camera_post_handler(httpd_req_t *req)
     /* 立即生效：翻转/镜像/日夜模式/画质（OV5640 set_quality 单寄存器写，安全） */
     camera_set_flip(cfg->cam_vflip, cfg->cam_hmirror);
     camera_set_day_night(cfg->day_night_mode);
+    if (image_changed) {
+        camera_apply_image_settings();   /* 滑杆改动热生效 */
+    }
     flash_led_set_gpio(cfg->ir_gpio);   /* 契约 v2.2：IR 脚热切换（同脚幂等） */
     /* 契约 v2.3：档位立即生效（灯亮着则当场调光；自动模式引擎 ≤10s 内
      * 也会按新档位重申——白天/灯灭时无可见动作，下次点灯即用新档） */
@@ -2479,7 +2590,10 @@ esp_err_t web_server_start(uint16_t port)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 40;   /* 27 static + /ws + 3 ONVIF（v1.5 events_service）, margin for growth */
-    config.stack_size = 16384;   /* 16KB: download handler has ~6KB locals + nested calls */
+    /* 2026-12-11 实测：MJPEG+RTSP+全 API 负载下栈余量 8560B（16KB 用 7.8KB）；
+     * download handler 本地缓冲实测 ~1KB（query256+name128+sha288）。12KB
+     * 留 4KB 余量。内部 DRAM 是本板最稀缺资源。 */
+    config.stack_size = 12288;
     config.uri_match_fn = httpd_uri_match_wildcard;
     /* 2026-09-02 EMFILE 事故：httpd 独占 11 会挤占 :81/:554/上传器。
      * 收缩到 8 给系统其他 socket 使用者留余量（LWIP_MAX_SOCKETS=24）。 */

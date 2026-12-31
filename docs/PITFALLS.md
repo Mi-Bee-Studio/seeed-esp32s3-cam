@@ -1616,6 +1616,214 @@ RTT 均值 177ms/峰值 525ms——**RSSI -40dBm 强信号下完全不合理**�
 
 ---
 
+### PIT-064 调度器 assert / 录制任务退出竞态（2026-12-04，seeed）
+
+**症状**：RTSP/MJPEG 客户端断开后数秒整机重启；串口
+`assert failed: prvSelectHighestPriorityTaskSMP tasks.c:3642
+(xTaskScheduled == 1)`，backtrace 全在 `vTaskSwitchContext/_frxt_dispatch`
+且带 `|<-CORRUPTED`，crash_breaker panic_cnt 递增。
+**真因**：recording_task / sd_writer_task 先置句柄 NULL 再 self-delete；
+`recorder_full_stop` 以句柄 NULL 判定退出，在 self-delete 窗口内
+`vQueueDelete(s_write_q)`，而 writer 仍阻塞在该队列 → 队列等待链表/就绪
+链表腐坏。WiFi 掉线触发的 MJPEG 断开 → preview 结束 → 停采集是最易复现
+时序。
+**修复**：两个任务在"最后一步"置 EventGroup 退出位（此后不再碰队列），
+full_stop 等两位齐后才 `vQueueDelete`；超时保留队列（宁泄漏不腐坏）。
+见 `main/video_recorder.c` 的 `REC_EXIT_RECORDER/WRITER`。
+**教训**：FreeRTOS 任务退出握手不要用"句柄=NULL"当完成信号；删除任何
+队列/信号量前，必须确认没有任务阻塞其上（EventGroup/join 后才释放）。
+
+### PIT-065 日志钩子把栈缓冲塞进 2KB 定时器任务 → 调度器 assert（2026-12-07，seeed）
+
+**症状**：每天 **02:00 整**（路由器夜间重启）连续 3 次重启，随后 crash_breaker
+进 SAFE，09:31 才自愈；串口每次都是
+`assert failed: prvSelectHighestPriorityTaskSMP tasks.c:3642
+(xTaskScheduled == ((BaseType_t)1))`，backtrace 全在调度器、`|<-CORRUPTED`。
+**关键特征**：9/9 次崩溃都发生在 `wifi_manager: Retry N (network failures…)`
+这行日志之后 **7ms 内**，且第 2/3 次重启时设备根本没连上 AP、没有任何
+MJPEG/RTSP 客户端、录像任务也没启动——所以与录制/推流无关。
+**真因**：2026-12-04 为消除日志路径 malloc 抖动，把 vprintf 钩子改成
+`char tmp[512]` **栈**缓冲。而该日志由 FreeRTOS 软件定时器任务 `Tmr Svc`
+（`CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=2048`）打印——钩子等于给全系统
+每个任务加 512B 栈开销，定时器任务当场溢出（实测：日志前余量 1260B，
+该行日志本身要 784B，加 512B 缓冲 = 1296B > 1260B），向下踩坏相邻堆块
+（TCB/链表节点）→ 下一次上下文切换时调度器断言。
+**修复**：
+1. 钩子改用 **PSRAM 静态行缓冲 + 0 超时互斥**（拿不到锁就丢该行，控制台
+   输出不受影响），栈开销归零，顺带修掉两核并发写 `s_ring_head` 的竞态。
+2. `CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH` 2048 → **3072** 并落进
+   `sdkconfig.defaults`（余量 476B → 1420B）。
+3. 新增 `AT+WIFIDROP`（断链复现）与 `AT+STKHWM`（小栈任务高水位）两条板级
+   扩展命令——否则这条路径只能等真实 AP 重启才能回归。
+**验证**：`AT+WIFIDROP` ×4（含 2 路 MJPEG + RTSP 在挂）零重启零 assert；
+`Tmr Svc` 余量 1420B；日志环内容正常。
+**教训**：**vprintf 日志钩子的栈开销是全局税，必须按最小栈任务（2KB）做预算**。
+改日志格式/钩子后，用 `AT+STKHWM` 核对 `Tmr Svc`/`sys_evt` 余量，别只看
+控制台"能打印出来"就以为没事。
+
+### PIT-066 昼夜引擎锁死黑白：常开执行器 + 死带 = 自锁（2026-12-08，seeed）
+
+**症状**：相机从某天傍晚切黑白后，**整个白天也一直是黑白**（实测连续
+21h），IR 补光灯常亮、画面灰阶、温度偏高。
+**真因**：判亮阈值在 IR 点亮时抬到 160（防 IR 回授自激振荡），而本板
+IR 满档时画面 luma 稳定在 ~110——既不低于"暗"阈值 40，也不高于 160，
+`confirm_cnt` 每个周期都被清零，状态机**没有任何出口**。这不是阈值调错，
+而是"状态判定量被自己控制的执行器污染"的结构性死锁：IR 开着 → 测到的
+永远是 IR 照亮后的亮度 → 永远判不出环境光。
+**修复**：黑白期间周期性**关掉执行器再测**（`probe_ambient`：IR off
+1.2s → 采 luma → >65 切彩色/否则恢复 IR），首次探针在启动后 30s，之后
+每 10min 一次（`DN_PROBE_*`）。副产品：夜里有人开灯也会在 ≤10min 内切彩色。
+**后续（2026-12-11）**：另一个方向的缺陷——IR **灭**（彩色）时暗门槛仍是
+40，luma 落在 [40,65] 死带就停在"彩色 + IR 灭"的暗糊画面（现场 luma=41）。
+IR 灭时没有回授风险，暗门槛直接用亮阈值 65；IR 亮时仍守 40/160 迟滞 +
+环境光探针。
+
+**教训**：任何"用传感器判定、再用执行器改变该传感器读数"的闭环，都必须
+留一个**关掉执行器的探测窗口**，否则迟滞带一旦覆盖执行器的作用范围就是
+永久自锁。同类风险点：AGC/AEC 与补光灯、自动增益与静音检测。
+
+### PIT-067 配置项"三处齐全、唯独没生效"（2026-12-08，seeed）
+
+**症状**：相机页的亮度/对比度/饱和度/锐度四根滑杆**从来没显示过**；
+即便手工构造 POST，值也只存 NVS，画面无变化。
+**真因**（两处独立断点，缺一不可）：
+1. `GET /api/camera` 的 `camera_state_json()` 没有这四个键 → SPA 的
+   `if (d['cam_'+k] !== undefined) … else row.hidden = true` 直接把整行
+   隐藏（`/api/config` 里倒是有，但相机页读的是 `/api/camera`）。
+2. 全仓没有任何 `sensor->set_brightness/…` 调用 → 值从未落到 ISP。
+**修复**：`camera_state_json()` 回显四键；新增
+`camera_apply_image_settings()`（init 末尾 + `POST /api/camera` 热生效），
+黑白模式下跳过饱和度（与 OV5640 的 CMX 灰度实现冲突）。锐度实测
+边缘方差 0→103.5 / +1→110.2 / +2→113.2，默认 +1。
+**教训**：加配置项要能回答"**谁消费它**"。NVS 键 + API + SPA 三处齐全
+很容易让人以为"功能已经有了"——验收标准应是"改值后设备行为/寄存器
+可观测地变化"，而不是"字段能读回来"。回显缺失还会让前端静默隐藏控件，
+比报错更难发现。
+
+### PIT-068 资源门槛比实际基线还高 = 随机拒绝（2026-12-08，seeed）
+
+**症状**：RTSP 客户端（NVR/ffmpeg）**时好时坏**，同一台设备、同样负载，
+有时能出帧，有时连 DESCRIBE 都失败；相机日志里是
+`Rejecting RTSP connection: internal heap total=21387B block=11776B < floors
+24576/7168B`。更怪的是**没有任何 MJPEG 客户端**时也会被拒。
+**真因**：12-07 定门槛时的前提是"空闲内部堆 30KB"，但 12-08 实测本板
+空闲基线只有 **23559B**（1s×24 次采样；瞬态 21.5-22.8KB）——门槛比
+基线高 1KB，于是准入判定变成了"碰上哪个瞬时值"的抽签。同时该门槛的
+成本模型也过时：rtsp_video/rtsp_audio 两个 feed 任务在 server_start
+就已常驻（6KB×2），**新连接实际只需 6KB 控制任务栈**。
+**修复**：总量门槛 24KB→20KB；连续块门槛 7168→**6656**（=6144 栈 +
+512 TCB/对齐余量），这个值是从"2 路 MJPEG 时实测最大连续块 6656B"反推的。
+修后 0/1/2 路 MJPEG + RTSP 全部通过（2 路时 3/3）。
+**教训**：①资源门槛必须写成"**实际消耗 + 余量**"的算式，并标注测量日期
+和当时基线；②门槛一旦接近空闲基线，就会出现"什么都没干也随机失败"的
+诡异症状，比稳定失败更难查；③**先量基线再定门槛**，且量的时候要
+1s 级采样看瞬态，不要只抓一个点。
+
+### PIT-069 espp TcpSocket::transmit 把短写当成功 → interleaved 流错位（2026-12-08，seeed，**已修**）
+
+**症状**：RTSP TCP-interleaved 客户端（ffmpeg/NVR）偶发
+`Invalid data found when processing input` 或长时间拉不到帧，重连后又能好；
+伴随日志 `Dropping remaining RTP packets for session … after send backpressure`。
+**真因**：`managed_components/espp__socket/src/tcp_socket.cpp` 的
+`transmit()` 只调一次 `write()`，判据是 `num_bytes_sent >= 0`——**短写也被
+当成成功**。TCP-interleaved 的帧头（`$` + channel + 16 位长度）与负载在
+同一个 buffer 里，一次短写就会让客户端按长度读到的字节数不够、后续
+`$` 落进负载中间 → 整条 RTSP 流永久错位（只能重连）。链路越拥塞
+（例如同时 2 路 MJPEG）短写概率越高，这就是"时好时坏"的来源。
+**缓解（已做）**：RTSP 在场时 MJPEG 上限降到 1，避免空口被打满把短写
+概率推高；内存门槛按实测基线修正（PIT-068）。
+**正解（已做）**：`espp__socket` vendor 到 `components/espp__socket`，
+`transmit()` 改 write-all 循环：短写续写剩余字节、`EINTR` 重试、
+`EAGAIN`/`EWOULDBLOCK` 在 `SO_SNDTIMEO=2s` 下重试、总截止 5s；仍未写完
+则 `connected_=false` 并返回 false（丢会话让客户端重连），**绝不把半帧
+当成功**。`main/idf_component.yml` 用 `override_path` 指向本地副本
+（`version: '*'` + `override_path: ../components/espp__socket`）。
+**教训**：POSIX `write()` 在阻塞 socket 上**允许短写**；凡是"写整个协议帧"
+的地方都必须循环写到完（或明确放弃并断开会话），绝不能"返回非负 = 成功"。
+
+### PIT-070 配置键"写得进、读不回"：逐键加载器漏读（2026-12-09，seeed）
+
+**症状**：`POST /api/config {"log_upload_url": ...}` 返回 ok、当场生效，
+但**每次重启后**日志上报就回到"未配置"；同一份配置里的相机参数却完好。
+换成全新 NVS 分区依旧复现。
+
+**排查关键点**：`config_save()` 每次开机都会被 `config_load_from_sd()`
+无条件调用一遍（"保持 NVS 与 SD 覆盖同步"），所以开机日志里总有
+`Config saved to NVS`。看起来像"保存成功"，实际写回的是**刚加载的
+（错误）值**，形成自我维持：读空 → 存空 → 下次读空。NVS 里永远能找到
+历史上有过正确的值，很容易误判为"分区损坏"（本次确实为此重建过 NVS，
+但问题依旧，才回头查代码）。
+
+**真因**：`config_manager.c` 有**两个加载器**：
+- `load_legacy_namespace()`：旧 `cam_config` 命名空间的迁移读取，含
+  `log_url`/`log_en`；
+- `load_keys_from_nvs()`：正常开机的逐键读取，**漏了这两个键**。
+写入 `write_keys_to_nvs()` 是两者共用且完整的，所以"写有、读无"。
+
+**修复**：在 `load_keys_from_nvs()` 补读；`rd_str()` 增加非 NOT_FOUND
+错误告警，避免以后再出现无声失败。
+
+**教训**：①配置项验收必须**断电重启后**验证，不能只看 POST 返回；
+②"开机必有一次 save"会掩盖读路径缺陷，看到 `Config saved` 不代表值正确；
+③同一个配置有两套读写路径（迁移/常规）时，改键必须两边都过一遍；
+④先怀疑代码再怀疑分区，重建 NVS 前先确认读路径真的读了这个键。
+
+### PIT-071 采集"代"重叠：old writer 读全局队列 → xQueueReceive(NULL)（2026-12-11，seeed）
+
+**症状**：11:09 RTSP 客户端异常断开后整机重启：
+`assert failed: xQueueReceive queue.c:1531 (( pxQueue ))`，backtrace
+`sd_writer_task video_recorder.c:840`。
+
+**链条**：
+1. RTSP 会话断开 → `recorder_preview_release` 先把状态置 IDLE，**在锁外**
+   调 `recorder_full_stop`（等待退出位，最长 10s）。
+2. 此刻 MJPEG 新客户端接入 → `recorder_preview_acquire` 看到 IDLE →
+   `spawn_capture_tasks_locked`：创建新队列、新 recorder 任务，并**覆盖
+   全局 `s_write_q`**；清除退出位。
+3. 老一代 `sd_writer_task` 还活着（它每次循环都读全局 `s_write_q`），
+   被新队列/新状态牵着走。
+4. writer ��建失败（内部堆不足）的失败路径 `vQueueDelete(s_write_q)` +
+   `s_write_q=NULL` → 老 writer 的 drain 循环 `xQueueReceive(NULL)` 断言。
+
+**修复（PIT-064 的同类窗口，本次是"代与代之间"）**：
+- 新增 `s_life_mtx`：`recorder_start/stop`、`preview_acquire/release`
+  全部串行化，`full_stop` 在锁内完成（此前锁外执行是根因）。
+- `spawn_capture_tasks_locked` 改为**先建队列+writer、后建 recorder**：
+  writer 失败时不会留下半启动的 recorder。
+- writer drain 循环加 `s_write_q &&` 防御，绝不 `xQueueReceive(NULL)`。
+
+**顺带修复**：WiFi 重连定时器连上后从不停表且回调自我续期，导致已连接
+状态下每 60s 一次 `esp_wifi_connect()`（日志 `Retry 551`），持续搅动
+lwIP 缓冲。现在 `GOT_IP` 时 `xTimerStop`，回调见已连接直接返回。
+
+**遗留（同类，未修）**：RTSP 会话在内部堆紧张时 `std::thread` 创建失败，
+本仓关闭了 C++ 异常 → `abort()`（PIT-025 的残余竞态；12-11 09:10 在 asus
+板实捕 `pthread: Failed to create task!`）。根本修法是 vendor `espp__task`
+并改用 `xTaskCreate`（失败返回 false 而非 abort）。诱因是外部客户端
+（`<客户端IP>`）每分钟重建 RTSP 会话，每次会话都吃 6KB+ 内部栈。
+
+### PIT-072 espp Task 用 std::thread：内存紧张时 pthread 失败直接 abort（2026-12-11，seeed）
+
+**症状**：RTSP 客户端密集重连期间整机重启，串口
+`E pthread: Failed to create task!` → `abort() was called at PC ...`，
+重启后 `rst_reason=4`（panic）。
+
+**真因**：`espp__task` 在 ESP-IDF 上用 `std::thread`（pthread 封装）创建
+任务。本仓 `-fno-exceptions`，`pthread_create` 失败时 libstdc++ 的
+`__throw_system_error` 走到异常桩 → **abort()**，而不是返回错误。
+PIT-025 的堆预检只能缩小窗口，检查与创建之间其它核（WiFi/lwIP、并发会话）
+仍可能把内存抢走。
+
+**修复**：`espp__task` vendor 到 `components/espp__task`（同 `espp__rtsp` /
+`espp__socket` 套路），ESP 分支改用
+`xTaskCreatePinnedToCoreWithCaps`（尊重 `stack_alloc_caps`，可用 PSRAM 栈），
+失败时 `logger_.error` 并返回 false；`notify_and_join()` 改用退出信号量。
+会话构造失败 → `is_closed()` → 连接被干净关闭，设备不再重启。
+
+**教训**：在关闭 C++ 异常的项目里，任何可能失败的 C++ 标准库调用
+（std::thread / std::make_unique 之外的分配类 / std::stoi）都是
+**隐式 abort**；要么开启异常，要么换成返回错误码的底层 API。
+
 ## 4. 新条目模板
 
 ```markdown

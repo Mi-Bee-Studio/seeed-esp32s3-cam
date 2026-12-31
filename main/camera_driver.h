@@ -135,6 +135,12 @@ esp_err_t camera_set_resolution(camera_res_t res);
  */
 esp_err_t camera_set_flip(bool vflip, bool hmirror);
 
+/**
+ * @brief 把 NVS 画质旋钮（亮度/对比度/饱和度/锐度）写入传感器 ISP。
+ *        初始化末尾自动调用；POST /api/camera 改动后再调一次即热生效。
+ */
+esp_err_t camera_apply_image_settings(void);
+
 /** @brief 设置日夜模式（彩色/黑白）
  * @param mode 0=彩色, 1=黑白, 2=自动(预留,当前等同0)
  * @return ESP_OK 成功, ESP_ERR_INVALID_STATE 未初始化, ESP_FAIL 失败

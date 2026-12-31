@@ -940,6 +940,20 @@ async function loadConfig() {
     }
     if (d.device_name !== undefined) $('device-name').value = d.device_name || '';
     if (d.timezone !== undefined) $('timezone').value = d.timezone || '';
+    if (d.allow_ap_fallback !== undefined) { $('row-ap-fallback').hidden = false; setToggle('ap-fallback', d.allow_ap_fallback); }
+    if (d.record_on_boot !== undefined || d.sd_log_enabled !== undefined) {
+        $('storage-cfg-card').hidden = false;
+        if (d.record_on_boot !== undefined) { $('row-record-on-boot').hidden = false; setToggle('record-on-boot', d.record_on_boot); }
+        if (d.sd_log_enabled !== undefined) { $('row-sd-log').hidden = false; setToggle('sd-log', d.sd_log_enabled); }
+    }
+    /* 远程上报（2026-12-09）：日志上传 + 告警 webhook。字段缺省（旧固件）隐藏。 */
+    if (d.log_upload_en !== undefined || d.log_upload_url !== undefined) {
+        $('remote-diag-panel').hidden = false;
+        if (d.log_upload_en !== undefined) { $('row-log-enable').hidden = false; setToggle('log-enable', d.log_upload_en); }
+        if (d.log_upload_url !== undefined) { $('row-log-url').hidden = false; $('log-url').value = d.log_upload_url || ''; }
+    }
+    if (d.alert_webhook_enabled !== undefined) { $('row-webhook-enable').hidden = false; setToggle('webhook-enable', d.alert_webhook_enabled); }
+    if (d.alert_webhook_url !== undefined) { $('row-webhook-url').hidden = false; $('webhook-url').value = d.alert_webhook_url || ''; }
     if (d.onvif_enable !== undefined) { $('row-onvif-enable').hidden = false; setToggle('onvif-enable', d.onvif_enable); }
     if (d.onvif_events !== undefined) { $('row-onvif-events').hidden = false; setToggle('onvif-events', d.onvif_events); }
     /* 水印（契约 v1.3，issue #11；板返回 wm_* 字段才渲染整卡） */
@@ -1015,6 +1029,7 @@ async function saveNetwork() {
             }
             if (name) payload.device_name = name;
             if (tz) payload.timezone = tz;
+            if (!$('row-ap-fallback').hidden) payload.allow_ap_fallback = $('ap-fallback').classList.contains('active');
             if (!Object.keys(payload).length) return;
             await api('/api/config', {
                 method: 'POST',
@@ -1030,6 +1045,61 @@ async function saveNetwork() {
             } else {
                 toast(window.i18n.t('toast.saved'), { type: 'success' });
             }
+        } catch (e) {
+            toast(window.i18n.t('toast.save_failed', { msg: e.message }), { type: 'error' });
+        }
+    });
+}
+
+/* ---------- 17d. 存储页行为开关（录像开机启动 / SD 事件日志） ---------- */
+async function saveStorageBehavior() {
+    try {
+        const payload = {};
+        if (!$('row-record-on-boot').hidden) payload.record_on_boot = $('record-on-boot').classList.contains('active');
+        if (!$('row-sd-log').hidden) payload.sd_log_enabled = $('sd-log').classList.contains('active');
+        if (!Object.keys(payload).length) return;
+        await api('/api/config', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        toast(window.i18n.t('toast.saved'), { type: 'success' });
+    } catch (e) {
+        toast(window.i18n.t('toast.save_failed', { msg: e.message }), { type: 'error' });
+    }
+}
+
+/* ---------- 17c. 远程上报（日志上传 + 告警 webhook） ---------- */
+async function saveRemoteReporting() {
+    try {
+        const url = $('log-url').value.trim();
+        const en = $('log-enable').classList.contains('active');
+        const whUrl = $('webhook-url').value.trim();
+        const whEn = $('webhook-enable').classList.contains('active');
+        /* 先写 URL（单独请求），再写开关：服务端在"同一请求里改 URL + 开启"
+         * 时会强制关掉开关（防误触发），分两步才能一次保存成功。 */
+        await api('/api/config', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ log_upload_url: url, alert_webhook_url: whUrl })
+        });
+        await api('/api/config', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ log_upload_en: en, alert_webhook_enabled: whEn })
+        });
+        toast(window.i18n.t('toast.saved'), { type: 'success' });
+    } catch (e) {
+        toast(window.i18n.t('toast.save_failed', { msg: e.message }), { type: 'error' });
+    }
+}
+
+async function sendDiagnosticsNow() {
+    const btn = $('btn-log-send');
+    await busy(btn, async () => {
+        try {
+            const r = await api('/api/logs/upload', { method: 'POST' });
+            const d = (r && r.data) || {};
+            toast(d.queued ? window.i18n.t('system.log_sent')
+                           : window.i18n.t('system.log_send_blocked', { reason: d.reason || '--' }),
+                  { type: d.queued ? 'success' : 'error' });
         } catch (e) {
             toast(window.i18n.t('toast.save_failed', { msg: e.message }), { type: 'error' });
         }
@@ -1423,6 +1493,11 @@ const bootSPA = async () => {
     initToggle('ai-face', () => saveAI());
     initToggle('ai-motion', () => saveAI());
     initToggle('ai-qr', () => saveAI());
+    initToggle('ap-fallback');
+    initToggle('record-on-boot', saveStorageBehavior);
+    initToggle('sd-log', saveStorageBehavior);
+    initToggle('log-enable', saveRemoteReporting);
+    initToggle('webhook-enable', saveRemoteReporting);
     initToggle('onvif-enable', () => saveStreaming());
     initToggle('onvif-events', () => saveStreaming());
     initToggle('flash-viewers', () => saveFlashViewers());   /* 板级扩展 */
@@ -1480,6 +1555,9 @@ const bootSPA = async () => {
     $('btn-wifi-scan').addEventListener('click', wifiScan);
     $('btn-network-save').addEventListener('click', saveNetwork);
     $('btn-streaming-save').addEventListener('click', saveStreaming);
+    $('btn-log-send').addEventListener('click', sendDiagnosticsNow);
+    ['log-url', 'webhook-url'].forEach(id =>
+        $(id).addEventListener('change', saveRemoteReporting));
     $('btn-wm-save').addEventListener('click', saveWatermark);
     document.querySelectorAll('#wm-pos-seg button').forEach(b =>
         b.addEventListener('click', () => {

@@ -2,8 +2,10 @@
 
 #include "socket_msvc.hpp"
 
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <system_error>
@@ -255,9 +257,10 @@ protected:
   std::shared_ptr<espp::TcpSocket> control_socket_;
   std::unordered_map<int, std::unique_ptr<Track>> tracks_;
 
+  std::atomic<bool> closed_{false};
+  std::atomic<bool> session_active_{false};
+
   uint32_t session_id_;
-  bool closed_ = false;
-  bool session_active_ = false;
 
   std::string server_address_;
   std::string rtsp_path_;

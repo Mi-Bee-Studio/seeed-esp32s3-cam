@@ -32,11 +32,21 @@ std::vector<RtpPayloadChunk> MjpegPacketizer::packetize(std::span<const uint8_t>
     return {};
   }
 
-  // Keep the original JPEG bytes in the payload so the depacketizer can
-  // preserve encoder-specific headers/tables when needed.
+  // RFC 2435: the RTP payload carries the *entropy-coded scan only*. The JPEG
+  // picture header (SOI..SOS, including DQT/DHT/SOF) is represented by the
+  // 8-byte MJPEG main header + Q tables, which the receiver re-serializes.
+  // Old code computed header_size but copied from offset 0, so every client
+  // except espp's private "raw JPEG" depacketizer saw SOI bytes inside the
+  // scan → ffmpeg/NVR couldn't reassemble a frame (2026-12-04 实测).
   size_t header_size = header.size();
   auto payload_data = frame_data;
-  size_t data_size = payload_data.size();
+  if (header_size == 0 || header_size >= payload_data.size()) {
+    logger_.warn("Skipping JPEG with empty scan (frame={} header={})", payload_data.size(),
+                 header_size);
+    return {};
+  }
+  const uint8_t *scan_data = payload_data.data() + header_size;
+  size_t data_size = payload_data.size() - header_size;
 
   logger_.debug("Packetizing JPEG frame: {}x{}, header={} bytes, scan={} bytes", width, height,
                 header_size, data_size);
@@ -75,7 +85,7 @@ std::vector<RtpPayloadChunk> MjpegPacketizer::packetize(std::span<const uint8_t>
       chunk.data[pos++] = 0;                                // fragment offset [23:16]
       chunk.data[pos++] = 0;                                // fragment offset [15:8]
       chunk.data[pos++] = 0;                                // fragment offset [7:0]
-      chunk.data[pos++] = 0;                                // fragment type
+      chunk.data[pos++] = 0;                                // Type = 0 (4:2:2; camera encoder)
       chunk.data[pos++] = 128;                              // q (128 = includes Q tables)
       chunk.data[pos++] = static_cast<uint8_t>(width / 8);  // width / 8
       chunk.data[pos++] = static_cast<uint8_t>(height / 8); // height / 8
@@ -92,8 +102,8 @@ std::vector<RtpPayloadChunk> MjpegPacketizer::packetize(std::span<const uint8_t>
       std::memcpy(chunk.data.data() + pos, q1.data(), Q_TABLE_SIZE);
       pos += Q_TABLE_SIZE;
 
-      // Scan data
-      std::memcpy(chunk.data.data() + pos, payload_data.data() + data_offset, first_chunk_size);
+      // Scan data (starts after SOI..SOS; data_offset is scan-relative)
+      std::memcpy(chunk.data.data() + pos, scan_data + data_offset, first_chunk_size);
       data_offset += first_chunk_size;
     } else {
       // Subsequent packets: MJPEG header + scan data (no Q tables)
@@ -108,13 +118,13 @@ std::vector<RtpPayloadChunk> MjpegPacketizer::packetize(std::span<const uint8_t>
       chunk.data[pos++] = static_cast<uint8_t>((data_offset >> 16) & 0xff); // offset [23:16]
       chunk.data[pos++] = static_cast<uint8_t>((data_offset >> 8) & 0xff);  // offset [15:8]
       chunk.data[pos++] = static_cast<uint8_t>(data_offset & 0xff);         // offset [7:0]
-      chunk.data[pos++] = 0;                                                // fragment type
+      chunk.data[pos++] = 0;                                                // Type = 0 (4:2:2)
       chunk.data[pos++] = 96;                                               // q (no Q tables)
       chunk.data[pos++] = static_cast<uint8_t>(width / 8);                  // width / 8
       chunk.data[pos++] = static_cast<uint8_t>(height / 8);                 // height / 8
 
-      // Scan data
-      std::memcpy(chunk.data.data() + pos, payload_data.data() + data_offset, chunk_data_size);
+      // Scan data (fragment offset is scan-relative, RFC 2435)
+      std::memcpy(chunk.data.data() + pos, scan_data + data_offset, chunk_data_size);
       data_offset += chunk_data_size;
     }
 

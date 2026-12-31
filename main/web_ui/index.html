@@ -274,6 +274,21 @@
           <div class="list" id="file-list"></div>
           <button class="btn btn-secondary btn-block" id="btn-files-more" hidden data-i18n="files.more">Load more</button>
         </div>
+
+        <div class="card" id="storage-cfg-card" hidden>
+          <div class="card-head">
+            <span class="card-icon"><svg class="icon"><use href="#i-record"/></svg></span>
+            <div><div class="card-title" data-i18n="storage.behavior">Recording behavior</div></div>
+          </div>
+          <div class="field" id="row-record-on-boot" hidden>
+            <div class="field-label" data-i18n="storage.record_on_boot">Record on boot</div>
+            <div class="toggle" id="record-on-boot" role="switch" aria-checked="false" tabindex="0"></div>
+          </div>
+          <div class="field" id="row-sd-log" hidden>
+            <div class="field-label" data-i18n="storage.sd_log">Event log on SD</div>
+            <div class="toggle" id="sd-log" role="switch" aria-checked="false" tabindex="0"></div>
+          </div>
+        </div>
       </div>
 
       <!-- Network -->
@@ -324,6 +339,13 @@
           <div class="field stack">
             <div class="field-label" data-i18n="network.timezone">Timezone (POSIX)</div>
             <input type="text" id="timezone" placeholder="CST-8">
+          </div>
+          <div class="field" id="row-ap-fallback" hidden>
+            <div style="min-width:0">
+              <div class="field-label" data-i18n="network.ap_fallback">AP fallback hotspot</div>
+              <div class="field-note" data-i18n="network.ap_fallback_hint">If both WiFi networks fail, start the setup hotspot instead of retrying forever</div>
+            </div>
+            <div class="toggle" id="ap-fallback" role="switch" aria-checked="false" tabindex="0"></div>
           </div>
           <button class="btn btn-primary btn-block" id="btn-network-save" style="margin-top:10px">
             <svg class="icon"><use href="#i-check"/></svg><span data-i18n="network.apply">Save</span>
@@ -471,6 +493,34 @@
               <button class="btn btn-primary" id="btn-ota-spiffs" data-i18n="system.ota_upload">Upload</button>
             </div>
           </div>
+        </div>
+
+        <div class="card" id="remote-diag-panel" hidden>
+          <div class="card-head">
+            <span class="card-icon"><svg class="icon"><use href="#i-globe"/></svg></span>
+            <div><div class="card-title" data-i18n="system.remote_diag">Remote reporting</div>
+            <div class="card-sub" data-i18n="system.remote_diag_hint">Diagnostics survive power loss and network outages</div></div>
+          </div>
+          <div class="field" id="row-log-enable" hidden>
+            <div class="field-label" data-i18n="system.log_upload">Log upload</div>
+            <div class="toggle" id="log-enable" role="switch" aria-checked="false" tabindex="0"></div>
+          </div>
+          <div class="field stack" id="row-log-url" hidden>
+            <div class="field-label" data-i18n="system.log_url">Collector URL</div>
+            <div class="field-note" data-i18n="system.log_url_hint">VictoriaLogs /insert/jsonline or any NDJSON HTTP endpoint</div>
+            <input type="text" id="log-url" placeholder="http://host:9428/insert/jsonline">
+          </div>
+          <div class="field" id="row-webhook-enable" hidden>
+            <div class="field-label" data-i18n="system.webhook">Alert webhook</div>
+            <div class="toggle" id="webhook-enable" role="switch" aria-checked="false" tabindex="0"></div>
+          </div>
+          <div class="field stack" id="row-webhook-url" hidden>
+            <div class="field-label" data-i18n="system.webhook_url">Webhook URL</div>
+            <input type="text" id="webhook-url" placeholder="http://host:port/alert">
+          </div>
+          <button class="btn btn-secondary btn-block" id="btn-log-send" style="margin-top:10px">
+            <svg class="icon"><use href="#i-cast"/></svg><span data-i18n="system.log_send">Send diagnostics now</span>
+          </button>
         </div>
 
         <div class="card">
